@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""password-generator — generate strong passwords and passphrases.
+
+Stdlib only, offline, no network. Uses :mod:`secrets` (CSPRNG).
+
+Usage:
+    python password_generator.py                  # one 16-char password
+    python password_generator.py --length 24 --count 5
+    python password_generator.py --no-symbols --no-digits
+    python password_generator.py --passphrase --words 5 --separator _
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import secrets
+import string
+import sys
+
+__version__ = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Built-in word list (EFF-style, small).
+#
+# A deliberately small, memorable word list shipped with the tool so it
+# works fully offline. Duplicates are removed at import time and the
+# entropy calculation uses the *deduplicated* size, so the reported
+# strength is never overstated by a duplicated entry.
+# ---------------------------------------------------------------------------
+_WORDS = """
+able acid acorn actor acute adapt addle admire admit adopt adore adult advice advise affair affect afford afraid after again agent agree ahead alarm album alert alike alive allow alone aloud alpha alter amber amend amount amuse anchor ancient anger angle angry animal ankle answer antique anxiety apart apex apple apply april apron arcade arch area arena argue arise armor army around arrive arrow art ash ask asleep aspect assess asset assign assist assume assure athlete atlas attach attack attempt attend attract august aunt author autumn average avoid awake award aware awful axis baby bacon badge bag bake balance ball bamboo banana band bank bar bare bark barn base basic basket bath battle bay beach beam bean bear beard beast beat beauty become bed bee beef beer before begin behave behind being belief bell belong below belt bench bend benefit berry beside best bet better beyond bicycle bid big bike bill bird birth birthday bit bite black blade blame blank blanket blast blaze blend bless blind block blood bloom blossom blue board boat body boil bold bolt bond bone bonus book boost boot border borrow boss both bottle bottom bounce bound bowl box brain branch brave bread break breath breeze brick bridge brief bright bring broad broken brook broom brother brown brush bubble bucket budget build bulb bulk bullet bunch burden burn burst bury bus bush business busy butter button buy buyer buzz cabin cable cage cake calm camel camera camp canal cancel cancer candle canvas cap capital captain capture car carbon card care career careful carpet carry cart case cash cast castle cat catch cattle cause ceiling celebrate cell cent center century certain chain chair chalk chance change chaos chapter charge charity chart chase cheap check cheese chef cherry chess chest chicken chief child chill chip choice choose chop church circle citizen city civil claim class clay clean clear clerk clever click client cliff climb clock close cloth cloud club coach coast coat code coffee coin cold collapse collar collect college color column combine come comfort comic command comment common company compare compete complete complex compose concert condition conduct confirm congress connect consider consist constant consult contact contain content contest context control cook cool copper copy core corn correct cost cotton couch cough could count county couple courage course court cousin cover crack craft crash crazy cream create credit creek crew cricket crime crisis crisp critic crop cross crowd crucial cruel cruise crush cry crystal culture cup cure curious current curtain curve custom cute cycle dad daily dairy damage dance danger dare dark data date daughter dawn day dead deal dear death debate debt decade decide decision declare decline deep deer defeat defend define degree delay deliver demand demo dentist deny depart depend deposit depth deputy derive describe desert design desk despite detail detect develop device devote diagram dial diamond diary dice differ difficult dig digital dinner direct dirt dirty disagree discover discuss disease dish dismiss display distance distant distinct ditch dive divide doctor dog doll domain donate door double doubt dove down dozen draft drag dragon drain drama draw dream dress drift drink drive drop drum dry duck due dull dump dust duty dwarf dwell dynamic each eagle ear early earn earth easily east easy eat echo edge edit educate effort egg eight either elbow elder elect elegant element elephant elevator elite else email embark emerge emotion employ empty enable end enemy energy engage engine enjoy enough ensure enter entire entry envelope episode equal equip era erase error escape essay essential estate estimate ethics even evening event every evidence evil exact examine example exceed except exchange excite excuse exercise exhaust exhibit exist exit expand expect expense expert explain explode explore export expose express extend extra eye face fact factor fail fair faith fall false family famous fancy far farm fashion fast fat fate father fault favor fear feather feature february federal fee feed feel fellow fence festival fetch fever few fiber fiction field fierce figure file fill film final finance find fine finger finish fire firm first fish fit fitness fix flag flame flash flat flavor flee fleet flesh flight float flood floor flour flow flower fluent fly focus fog fold folk follow food fool foot for force forest forget fork form formal former fortune forward found four frame free freeze fresh friend frog from front frost frozen fruit fuel full fun fund funny future gain galaxy gallery game gap garden garlic gas gate gather gaze gear gem gender general genius gentle genuine gesture get ghost giant gift girl give glad glass glide global glory glove goal goat gold golf good govern grab grace grade grain grand grant grape graph grasp grass grateful grave gray great green greet grid grief grin grip grocery ground group grow growth guard guess guest guide guilt guitar gun habit hair half hall hand handle happy harbor hard harm harvest hat hate have hawk hazard head health hear heart heat heavy height hello help hen her herb here hero hidden high hill hint hip hire history hit hobby hold hole holiday hollow home honest honor hope horizon horse hospital host hotel hour house huge human humor hunt hurry hurt husband ice icon idea ideal idle ignore ill image imagine impact imply import improve inch income indeed index indoor infant info initial injury inner input insect inside insight insist inspire install instance instead instrument insult intact intake integer intend intense interact interest internal international internet interpret interview into invent invest invite involve iron island issue item jacket january jazz jeans jet jewel job join joke journal journey joy judge juice july jump june junior jury just keen keep key kick kid kind king kiss kitchen knee knife knock know lab label labor ladder lady lake lamp land lane language lap large laser last late laugh launch law lawn layer lazy lead leaf league lean learn least leather leave lecture left leg legal lemon lend length lens less lesson let level liar liberty library license life lift light like limb limit line link lion liquid list listen little live load loan local locate lock log long look loose lord lose loss lost lot loud love low loyal luck luggage lunch machine mad magic magnet maid mail main major make male mammal manage manner manual many map march margin marine mark market marriage married marry mask mass master match mate math matter may mayor meal mean measure meat media medical meet melody member memory mention menu mercy merge merit merry mess metal method middle might mild milk mill mind mine minor minute miracle mirror miss mission mistake mix mode model modern modest moment money monitor monkey month moon moral more morning most mother motion motor mountain mouse mouth move movie much mud multiple muscle museum music must mutual myself mystery myth nail naked name narrow nation native nature near neat neck need needle negative neighbor neither nerve nest net network neutral never new news next nice night noble nobody noise none noon nor normal north nose note nothing notice notion novel now nuclear number nurse nut oak object oblige obtain obvious occasion occupy ocean odd of off offer office officer official often oil old olympic on once one onion only open opera opinion oppose option orange orbit order organ origin other ought our out outcome outer output outside oval oven over own owner pace pack page pain paint pair palace pale palm panel panic paper parade parent park part party pass past patch path patient pattern pause pay peace peach peak peanut pearl peasant pen pencil people pepper perfect perform perhaps period permanent permit person pet phase phone photo phrase physical piano pick picnic picture piece pig pigeon pile pilot pin pink pioneer pipe pirate pit pitch pity place plain plan plane planet plant plastic plate play plaza please pledge plenty plot plug plus pocket poem poet point polar pole police policy polish polite pool poor pop popular pork port pose position positive possess possible post pot potato pound pour powder power praise pray precise predict prefer prepare present press pretty prevent price pride priest prime prince print prior prison private prize probably problem proceed process produce product profile profit program progress project promise prompt proof proper property propose protect proud prove provide public pull pulse pump punch pupil purchase pure purpose push put puzzle quality quantum quarter queen question quick quiet quit quite quote rabbit race radio rail rain raise rally ram range rapid rare rate rather raw reach react read ready real realm reason recall receive recent recipe record recover red reduce refer reflect reform refuse regard region regret regular relate relax release relevant relief rely remain remark remind remote remove rent repair repeat replace reply report represent require rescue research reserve resident resist resolve resort resource respect respond rest result resume retail retain retire return reveal review reward rhythm rice rich ride right ring riot rise risk river road roast rock rocket role roll roof room root rope rose rough round route royal rub rude rug rule run rural rush sad safe sail salad sale salt same sample sand satisfy sauce save say scale scan scare scatter scene scent scheme school science scope score scrap screen screw script sea search season seat second secret section sector secure see seed seek seem segment select self sell send sense sentence series serious serve session set settle seven several severe shade shadow shake shall shame shape share sharp sheep sheet shelf shell shift shine ship shirt shock shoe shoot shop shore short shot should shoulder shout show shower shut shy sick side sigh sight sign signal silent silk silver similar simple since sing single sink sir sister sit site six size skate sketch ski skill skin skirt sky slave sleep slice slide slight slim slip slope slow small smart smell smile smoke smooth snake snap snow so soap soccer social sock soda soft soil solar soldier solid solve some son song soon sorry sort soul sound soup source south space spare spark speak special speed spell spend sphere spill spin spirit split spoke sponsor spoon sport spot spray spread spring square squeeze stable stadium staff stage stair stand star start state station stay steady steak steal steam steel steep steer stem step stick still sting stock stomach stone stop store storm story stove straight strange strap straw stream street stress stretch strict strike string strip stroke strong struggle student studio study stuff stupid style subject submit success such sudden suffer sugar suggest suit summer sun super supply support sure surface surge surprise surround survey survive suspect sustain swallow swan swap swear sweat sweep sweet swim swing switch symbol symptom system table tackle tail take tale talk tall tank tape target task taste tax tea teach team tear tech tell ten tend tennis tent term test text than thank that the their them theme then theory there these they thick thief thin thing think third this thorough those though thought thousand threat three throat through throw thumb thursday thus ticket tide tie tiger tight time tin tiny tip tire title to toast tobacco today toe together toilet token told tomato tomorrow tone tongue tonight too tool tooth top topic torch total touch tough tour toward tower town toy trace track trade traffic trail train transfer trap travel tray tread treasure treat tree trend trial tribe trick trip troop trouble truck true trust truth try tube tuna tune turn twelve twenty twice twin two type ugly ultimate unable uncle under union unit universe unknown unless until unusual update upon upper upset urban urge use used useful user usual utility vacant vacuum vague valid valley value van vapor various vast vehicle velvet vendor venture venue verb verify version very vessel veteran via victim victory video view village vine vintage violin virtual virus visa vision visit visual vital vivid vocal voice volcano volume vote voyage wage waist wait wake walk wall want war warm warn wash waste watch water wave way wealth weapon wear weather web wedding week weird welcome well west wet whale what wheat wheel when where which while whisper white whole why wide wife wild will win wind window wine wing winter wipe wire wise wish with within without witness wolf woman wonder wood wool word work world worry worth would wound wrap wrist write wrong yard year yellow yes yet yield you young your youth zone zoo
+""".split()
+
+# Deduplicate, preserving first occurrence (entropy uses the real size).
+WORDLIST: list[str] = list(dict.fromkeys(_WORDS))
+
+
+# ---------------------------------------------------------------------------
+# Strength meter
+# ---------------------------------------------------------------------------
+def entropy_bits(pool_size: int, length: int) -> float:
+    """Shannon entropy in bits for `length` uniform picks from `pool_size`."""
+    if pool_size <= 1 or length <= 0:
+        return 0.0
+    return length * math.log2(pool_size)
+
+
+def rating(bits: float) -> str:
+    """Human-readable rating for an entropy estimate."""
+    if bits < 28:
+        return "Very weak"
+    if bits < 36:
+        return "Weak"
+    if bits < 60:
+        return "Fair"
+    if bits < 80:
+        return "Strong"
+    if bits < 128:
+        return "Very strong"
+    return "Excellent"
+
+
+def strength_line(bits: float) -> str:
+    return f"~{bits:.0f} bits of entropy — {rating(bits)}"
+
+
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
+def build_charset(
+    *,
+    lowercase: bool,
+    uppercase: bool,
+    digits: bool,
+    symbols: bool,
+) -> tuple[str, list[str]]:
+    """Return (pool, required_groups). Each required group contributes
+    at least one character to the password when length allows."""
+    groups: list[str] = []
+    if lowercase:
+        groups.append(string.ascii_lowercase)
+    if uppercase:
+        groups.append(string.ascii_uppercase)
+    if digits:
+        groups.append(string.digits)
+    if symbols:
+        groups.append(string.punctuation)
+    return "".join(groups), groups
+
+
+def generate_password(length: int, pool: str, groups: list[str]) -> str:
+    """One password of `length` chars drawn from `pool`.
+
+    When the length allows it, guarantees at least one character from
+    every enabled group (so --no-symbols really means "no symbols", and
+    a default password always contains all four classes).
+    """
+    if length < len(groups):
+        # Too short to cover every group: just draw uniformly.
+        return "".join(secrets.choice(pool) for _ in range(length))
+    chars = [secrets.choice(g) for g in groups]
+    chars += [secrets.choice(pool) for _ in range(length - len(groups))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def generate_passphrase(words: int, separator: str) -> str:
+    return separator.join(secrets.choice(WORDLIST) for _ in range(words))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="password_generator.py",
+        description="Generate strong passwords and passphrases (stdlib only, offline).",
+    )
+    p.add_argument("--length", type=int, default=16,
+                   help="password length (default: 16)")
+    p.add_argument("--count", type=int, default=1,
+                   help="how many passwords to generate (default: 1)")
+    p.add_argument("--no-lowercase", action="store_true",
+                   help="exclude lowercase letters")
+    p.add_argument("--no-uppercase", action="store_true",
+                   help="exclude uppercase letters")
+    p.add_argument("--no-digits", action="store_true",
+                   help="exclude digits")
+    p.add_argument("--no-symbols", action="store_true",
+                   help="exclude symbols/punctuation")
+    p.add_argument("--passphrase", action="store_true",
+                   help="generate a word-based passphrase instead of a password")
+    p.add_argument("--words", type=int, default=4,
+                   help="number of words in a passphrase (default: 4)")
+    p.add_argument("--separator", default="-",
+                   help="word separator for passphrases (default: '-')")
+    p.add_argument("--quiet", action="store_true",
+                   help="print only the password(s), no strength meter")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p.parse_args(argv)
+
+
+def _plural(n: int, singular: str, plural: str | None = None) -> str:
+    return singular if n == 1 else (plural or singular + "s")
+
+
+def fail(message: str) -> "SystemExit":
+    """Clean, user-facing error: message on stderr, exit code 2, no traceback."""
+    print(f"error: {message}", file=sys.stderr)
+    return SystemExit(2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    if args.count < 1:
+        raise fail("--count must be at least 1")
+    if args.length < 1:
+        raise fail("--length must be at least 1")
+    if args.length > 256:
+        raise fail("--length must be at most 256")
+    if args.count > 100:
+        raise fail("--count must be at most 100")
+
+    if args.passphrase:
+        if args.words < 1:
+            raise fail("--words must be at least 1")
+        if args.words > 32:
+            raise fail("--words must be at most 32")
+        bits = entropy_bits(len(WORDLIST), args.words)
+        for _ in range(args.count):
+            print(generate_passphrase(args.words, args.separator))
+        if not args.quiet:
+            print(f"# passphrase: {args.words} "
+                  f"{_plural(args.words, 'word')} from a "
+                  f"{len(WORDLIST)}-word list — {strength_line(bits)}",
+                  file=sys.stderr)
+        return 0
+
+    pool, groups = build_charset(
+        lowercase=not args.no_lowercase,
+        uppercase=not args.no_uppercase,
+        digits=not args.no_digits,
+        symbols=not args.no_symbols,
+    )
+    if not pool:
+        raise fail("no character sets enabled: "
+                   "you disabled lowercase, uppercase, digits and symbols")
+    bits = entropy_bits(len(pool), args.length)
+    for _ in range(args.count):
+        print(generate_password(args.length, pool, groups))
+    if not args.quiet:
+        print(f"# password: length {args.length}, {len(pool)}-char pool "
+              f"— {strength_line(bits)}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
