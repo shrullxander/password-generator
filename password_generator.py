@@ -8,6 +8,7 @@ Usage:
     python password_generator.py --length 24 --count 5
     python password_generator.py --no-symbols --no-digits
     python password_generator.py --passphrase --words 5 --separator _
+    python password_generator.py --pronounceable --length 16
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # Built-in word list (EFF-style, small).
@@ -110,6 +111,134 @@ def generate_passphrase(words: int, separator: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Pronounceable passwords (syllable-based)
+#
+# Passwords are built from random syllables (onset + vowel + optional
+# coda), so they read like nonsense words — "bravo-kendo" style — and are
+# far easier to remember and type than a random character string, at the
+# cost of less entropy per character. Each random choice contributes
+# log2(len(table)) bits, so generate_pronounceable() returns the password
+# together with an honest entropy estimate for what was actually drawn.
+# (The estimate is slightly generous: the final syllable may be truncated
+# to hit the exact length, and a consonant run between two vowels can
+# occasionally be split two ways. Treat it as an estimate, as usual.)
+# ---------------------------------------------------------------------------
+_SINGLE_ONSETS = [
+    "b", "c", "d", "f", "g", "h", "j", "k", "l", "m", "n", "p",
+    "qu", "r", "s", "t", "v", "w", "y", "z",
+    "ch", "sh", "th", "ph", "wh",
+]
+_CLUSTER_ONSETS = [
+    "bl", "br", "cl", "cr", "dr", "fl", "fr", "gl", "gr", "kl", "kr",
+    "pl", "pr", "sc", "sk", "sl", "sm", "sn", "sp", "st", "str",
+    "sw", "tr", "tw",
+]
+_VOWELS = [
+    "a", "e", "i", "o", "u",
+    "ai", "au", "ea", "ee", "ei", "ia", "ie", "io", "oa", "oi", "oo",
+    "ou", "ue",
+]
+_CODAS = [
+    "b", "d", "f", "g", "k", "l", "m", "n", "p", "r", "s", "t", "x", "z",
+    "ch", "ck", "ll", "ng", "nk", "sh", "ss", "st", "th",
+]
+# C = single onset, K = cluster onset, V = vowel, D = coda.
+_SYLLABLE_PATTERNS = ("CV", "CVD", "VD", "KV", "KVD")
+
+
+def _random_syllable() -> tuple[str, float]:
+    """One random syllable plus the entropy (bits) of the choices behind it."""
+    pattern = secrets.choice(_SYLLABLE_PATTERNS)
+    bits = math.log2(len(_SYLLABLE_PATTERNS))
+    tables = {"C": _SINGLE_ONSETS, "K": _CLUSTER_ONSETS,
+              "V": _VOWELS, "D": _CODAS}
+    parts: list[str] = []
+    for slot in pattern:
+        table = tables[slot]
+        parts.append(secrets.choice(table))
+        bits += math.log2(len(table))
+    return "".join(parts), bits
+
+
+def _maybe_capitalize(syllable: str, *, uppercase: bool,
+                      lowercase: bool) -> tuple[str, float]:
+    """Capitalize a syllable per the enabled cases.
+
+    Both cases enabled: a fair coin flip per syllable (1 bit). Only one
+    case enabled: deterministic (0 bits) — and all-uppercase really
+    means all-uppercase, so .upper(), not .capitalize()."""
+    if uppercase and not lowercase:
+        return syllable.upper(), 0.0
+    if lowercase and not uppercase:
+        return syllable, 0.0
+    if secrets.randbelow(2):
+        return syllable.capitalize(), 1.0
+    return syllable, 1.0
+
+
+def generate_pronounceable(length: int, *, lowercase: bool = True,
+                           uppercase: bool = True, digits: bool = True,
+                           symbols: bool = True) -> tuple[str, float]:
+    """A pronounceable password of exactly `length` characters.
+
+    Syllables are joined until the target length is reached (the last
+    syllable is truncated if it overshoots). When digits/symbols are
+    enabled, one of each is inserted at a random position so the result
+    still satisfies typical site requirements; the --no-digits and
+    --no-symbols flags omit them, and --no-uppercase / --no-lowercase
+    control capitalization. At least one syllable character is always
+    kept, so very short lengths simply get fewer (or no) extras.
+
+    Returns (password, entropy_bits).
+    """
+    if not (lowercase or uppercase or digits or symbols):
+        raise ValueError("no character sets enabled")
+    extra_sets: list[str] = []
+    if digits:
+        extra_sets.append(string.digits)
+    if symbols:
+        extra_sets.append(string.punctuation)
+    # Keep at least one syllable character even for tiny lengths.
+    n_extras = min(len(extra_sets), max(0, length - 1))
+    base_len = length - n_extras
+
+    syllables: list[str] = []
+    bits = 0.0
+    total = 0
+    any_capitalized = False
+    while total < base_len:
+        syllable, syl_bits = _random_syllable()
+        syllable, cap_bits = _maybe_capitalize(
+            syllable, uppercase=uppercase, lowercase=lowercase)
+        any_capitalized |= syllable[:1].isupper()
+        syllables.append(syllable)
+        bits += syl_bits + cap_bits
+        total += len(syllable)
+    if lowercase and uppercase and not any_capitalized:
+        # A coin flip per syllable can leave everything lowercase (~1 in
+        # 2**n). Like generate_password() guaranteeing one char per group,
+        # guarantee at least one capitalized syllable when both cases are
+        # enabled — pick one at random (log2(n) bits).
+        idx = secrets.randbelow(len(syllables))
+        syllables[idx] = syllables[idx].capitalize()
+        bits += math.log2(len(syllables))
+    chars = list("".join(syllables)[:base_len])
+
+    for charset in extra_sets[:n_extras]:
+        chars.insert(secrets.randbelow(len(chars) + 1),
+                     secrets.choice(charset))
+        bits += math.log2(len(charset)) + math.log2(len(chars))
+    # The password is a string over the enabled alphabet, so its entropy
+    # cannot exceed length * log2(alphabet size). This binds only for
+    # tiny lengths, where the truncated last syllable's choices would
+    # otherwise overstate the bits (e.g. 12 bits claimed for 1 char).
+    alphabet = (26 if lowercase else 0) + (26 if uppercase else 0) \
+        + (10 if digits else 0) + (len(string.punctuation) if symbols else 0)
+    bits = min(bits, length * math.log2(alphabet))
+    return "".join(chars), bits
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -129,8 +258,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="exclude digits")
     p.add_argument("--no-symbols", action="store_true",
                    help="exclude symbols/punctuation")
-    p.add_argument("--passphrase", action="store_true",
-                   help="generate a word-based passphrase instead of a password")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--passphrase", action="store_true",
+                      help="generate a word-based passphrase instead of a password")
+    mode.add_argument("--pronounceable", action="store_true",
+                      help="generate a syllable-based pronounceable password")
     p.add_argument("--words", type=int, default=4,
                    help="number of words in a passphrase (default: 4)")
     p.add_argument("--separator", default="-",
@@ -156,10 +288,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.count < 1:
         raise fail("--count must be at least 1")
-    if args.length < 1:
-        raise fail("--length must be at least 1")
-    if args.length > 256:
-        raise fail("--length must be at most 256")
     if args.count > 100:
         raise fail("--count must be at most 100")
 
@@ -178,6 +306,14 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
         return 0
 
+    # --length is only meaningful for password modes. It used to be
+    # validated before the mode branch, so `--passphrase --length 0`
+    # failed even though passphrases never use --length.
+    if args.length < 1:
+        raise fail("--length must be at least 1")
+    if args.length > 256:
+        raise fail("--length must be at most 256")
+
     pool, groups = build_charset(
         lowercase=not args.no_lowercase,
         uppercase=not args.no_uppercase,
@@ -187,6 +323,24 @@ def main(argv: list[str] | None = None) -> int:
     if not pool:
         raise fail("no character sets enabled: "
                    "you disabled lowercase, uppercase, digits and symbols")
+
+    if args.pronounceable:
+        bits = 0.0
+        for _ in range(args.count):
+            password, bits = generate_pronounceable(
+                args.length,
+                lowercase=not args.no_lowercase,
+                uppercase=not args.no_uppercase,
+                digits=not args.no_digits,
+                symbols=not args.no_symbols,
+            )
+            print(password)
+        if not args.quiet:
+            print(f"# pronounceable password: length {args.length}, "
+                  f"syllable-based — {strength_line(bits)}",
+                  file=sys.stderr)
+        return 0
+
     bits = entropy_bits(len(pool), args.length)
     for _ in range(args.count):
         print(generate_password(args.length, pool, groups))

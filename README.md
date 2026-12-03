@@ -9,6 +9,9 @@ standard library only, fully offline.
 - Random passwords from `secrets` (a cryptographically secure RNG) —
   lowercase, uppercase, digits and symbols, each excludable.
 - Word-based passphrases from a built-in word list (no network fetch).
+- Pronounceable passwords built from random syllables
+  (`--pronounceable`) — easier to remember and type than random
+  characters, with one digit and one symbol mixed in by default.
 - Strength meter: entropy estimate in bits plus a plain-language rating.
 - When the length allows it, every generated password contains at least
   one character from each enabled character class.
@@ -45,6 +48,12 @@ python3 password_generator.py --no-lowercase --no-uppercase --no-symbols --lengt
 # A 5-word passphrase, words joined by underscores
 python3 password_generator.py --passphrase --words 5 --separator _
 
+# A pronounceable 16-character password (syllables + digit + symbol)
+python3 password_generator.py --pronounceable
+
+# A pronounceable password, letters only, 20 characters
+python3 password_generator.py --pronounceable --length 20 --no-digits --no-symbols
+
 # Passphrases only, no strength meter on stderr
 python3 password_generator.py --passphrase --words 6 --quiet
 ```
@@ -63,6 +72,7 @@ cleanly into other tools); the strength meter goes to **stderr**.
 | `--no-digits` | off | Exclude digits |
 | `--no-symbols` | off | Exclude symbols/punctuation |
 | `--passphrase` | off | Generate a word passphrase instead |
+| `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--words N` | 4 | Words per passphrase (1–32) |
 | `--separator S` | `-` | Word separator for passphrases |
 | `--quiet` | off | Suppress the strength meter |
@@ -88,8 +98,37 @@ about 105 bits ("Very strong"). A 4-word passphrase from the built-in
 ~2,050-word list is about 44 bits ("Fair") — use 6+ words for anything
 important (see below).
 
+## Pronounceable passwords
+
+`--pronounceable` builds the password from random syllables — an onset
+consonant (or cluster) + a vowel + an optional coda, e.g. `bra`, `ken`,
+`stou`, `flim` — with each syllable randomly capitalized, so the result
+reads like a nonsense word instead of alphabet soup. That makes it
+easier to remember and to type correctly, which is the whole point: a
+password you can actually recall is one you won't reuse or write on a
+sticky note.
+
+By default one digit and one symbol are inserted at random positions so
+the result still passes typical site requirements. The usual flags
+apply: `--no-digits` / `--no-symbols` leave them out,
+`--no-uppercase` / `--no-lowercase` control capitalization, and
+`--length N` is the total length including the digit and symbol.
+
+The trade-off is entropy per character: a 16-character pronounceable
+password is typically around 70 bits ("Strong", usually 60–90), versus
+~105 bits for a random 16-character password from the full pool. Use a
+longer length (20+ characters, typically ~85–90 bits, "Very strong")
+for anything important — the strength meter reports the estimate for
+exactly what was generated.
+
 ## Honest limits
 
+- **The pronounceable entropy figure is an estimate.** It is the sum of
+  `log2` of the choices actually drawn (syllable parts, capitalization
+  coin flips, digit/symbol picks and insertion positions). It is
+  slightly generous: the last syllable may be truncated to hit the
+  exact length, and a consonant run between two vowels can occasionally
+  be split two ways. Treat it as an estimate, as with the other modes.
 - **The passphrase word list is small.** It is a built-in list of
   roughly 2,050 common words so the tool works offline with no
   download. A 4-word passphrase from it (~44 bits) is *not* as strong
