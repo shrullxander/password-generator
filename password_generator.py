@@ -8,6 +8,7 @@ Usage:
     python password_generator.py --length 24 --count 5
     python password_generator.py --no-symbols --no-digits
     python password_generator.py --passphrase --words 5 --separator _
+    python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
 """
 
@@ -19,7 +20,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Built-in word list (EFF-style, small).
@@ -35,6 +36,52 @@ able acid acorn actor acute adapt addle admire admit adopt adore adult advice ad
 
 # Deduplicate, preserving first occurrence (entropy uses the real size).
 WORDLIST: list[str] = list(dict.fromkeys(_WORDS))
+
+
+def load_wordlist(path: str) -> list[str]:
+    """Load a custom wordlist file for passphrases.
+
+    Format: one word per line. Blank lines and comment lines (a ``#``
+    as the first non-whitespace character) are ignored. Words are
+    deduplicated, preserving first occurrence, so the entropy estimate
+    uses the real list size.
+
+    Raises ValueError with a plain-language message when the file is
+    missing, unreadable, not UTF-8, empty of usable words, or a line
+    holds more than one word.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        raise ValueError(f"wordlist file not found: {path}")
+    except IsADirectoryError:
+        raise ValueError(f"wordlist path is a directory, not a file: {path}")
+    except PermissionError:
+        raise ValueError(f"wordlist file is not readable: {path}")
+    except UnicodeDecodeError:
+        raise ValueError(f"wordlist file is not valid UTF-8 text: {path}")
+    except OSError as exc:
+        raise ValueError(f"cannot read wordlist file {path}: {exc.strerror or exc}")
+
+    words: list[str] = []
+    for lineno, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if any(ch.isspace() for ch in line):
+            raise ValueError(
+                f"wordlist file {path}: line {lineno} contains whitespace "
+                f"— one word per line (got: {line!r})"
+            )
+        words.append(line)
+    words = list(dict.fromkeys(words))
+    if not words:
+        raise ValueError(
+            f"wordlist file {path} contains no usable words "
+            f"(empty, or only blank lines and comments)"
+        )
+    return words
 
 
 # ---------------------------------------------------------------------------
@@ -106,8 +153,10 @@ def generate_password(length: int, pool: str, groups: list[str]) -> str:
     return "".join(chars)
 
 
-def generate_passphrase(words: int, separator: str) -> str:
-    return separator.join(secrets.choice(WORDLIST) for _ in range(words))
+def generate_passphrase(words: int, separator: str,
+                        wordlist: list[str] | None = None) -> str:
+    pool = WORDLIST if wordlist is None else wordlist
+    return separator.join(secrets.choice(pool) for _ in range(words))
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +242,15 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
     """
     if not (lowercase or uppercase or digits or symbols):
         raise ValueError("no character sets enabled")
+    if not (lowercase or uppercase):
+        # Syllables are letters: with both letter cases disabled there is
+        # nothing pronounceable to build from. (Previously the code fell
+        # through and emitted capitalized syllables anyway, silently
+        # ignoring --no-lowercase --no-uppercase.)
+        raise ValueError(
+            "pronounceable passwords need lowercase or uppercase enabled: "
+            "syllables are letters, and both letter cases are disabled"
+        )
     extra_sets: list[str] = []
     if digits:
         extra_sets.append(string.digits)
@@ -267,6 +325,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="number of words in a passphrase (default: 4)")
     p.add_argument("--separator", default="-",
                    help="word separator for passphrases (default: '-')")
+    p.add_argument("--wordlist", metavar="FILE", default=None,
+                   help="custom wordlist file for passphrases (one word per "
+                   "line; blank lines and #-comments ignored). "
+                   "Requires --passphrase.")
     p.add_argument("--quiet", action="store_true",
                    help="print only the password(s), no strength meter")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -291,18 +353,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.count > 100:
         raise fail("--count must be at most 100")
 
+    if args.wordlist is not None and not args.passphrase:
+        raise fail("--wordlist requires --passphrase: custom wordlists "
+                   "only apply to passphrases")
+
     if args.passphrase:
         if args.words < 1:
             raise fail("--words must be at least 1")
         if args.words > 32:
             raise fail("--words must be at most 32")
-        bits = entropy_bits(len(WORDLIST), args.words)
+        if args.wordlist is not None:
+            try:
+                wordlist = load_wordlist(args.wordlist)
+            except ValueError as exc:
+                raise fail(str(exc))
+            list_desc = (f"custom wordlist {args.wordlist} "
+                         f"({len(wordlist)} words)")
+        else:
+            wordlist = WORDLIST
+            list_desc = f"built-in {len(WORDLIST)}-word list"
+        bits = entropy_bits(len(wordlist), args.words)
         for _ in range(args.count):
-            print(generate_passphrase(args.words, args.separator))
+            print(generate_passphrase(args.words, args.separator, wordlist))
         if not args.quiet:
             print(f"# passphrase: {args.words} "
-                  f"{_plural(args.words, 'word')} from a "
-                  f"{len(WORDLIST)}-word list — {strength_line(bits)}",
+                  f"{_plural(args.words, 'word')} from the {list_desc} "
+                  f"— {strength_line(bits)}",
                   file=sys.stderr)
         return 0
 
@@ -325,6 +401,12 @@ def main(argv: list[str] | None = None) -> int:
                    "you disabled lowercase, uppercase, digits and symbols")
 
     if args.pronounceable:
+        if args.no_lowercase and args.no_uppercase:
+            raise fail("--pronounceable needs letters: --no-lowercase and "
+                       "--no-uppercase together leave no letters for "
+                       "syllables (use --no-digits/--no-symbols instead, "
+                       "or drop --pronounceable for a digits/symbols-only "
+                       "password)")
         bits = 0.0
         for _ in range(args.count):
             password, bits = generate_pronounceable(

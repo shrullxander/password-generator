@@ -1,0 +1,34 @@
+# example-wordlist.txt — sample custom wordlist for password-generator.
+#
+# One word per line. Blank lines and lines starting with '#' are ignored.
+# Use it like this:
+#   python3 password_generator.py --passphrase --words 4 --wordlist example-wordlist.txt
+#
+# For real accounts, use a much larger list (thousands of words):
+# a 4-word passphrase from this 24-word sample is only ~18 bits.
+# The full EFF large word list (7,776 words) is a good choice.
+
+apple
+banana
+cherry
+dragon
+eagle
+forest
+guitar
+harbor
+island
+jungle
+koala
+lemon
+meadow
+nutmeg
+ocean
+piano
+quartz
+river
+sunset
+tiger
+umbrella
+violet
+walnut
+zebra

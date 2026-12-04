@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Tests for password_generator.py (stdlib unittest, no third-party deps).
+
+Run:  python3 -m unittest test_password_generator -v
+"""
+
+import io
+import os
+import string
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+
+import password_generator as pg
+
+
+def _write_wordlist(content: str) -> str:
+    fd, path = tempfile.mkstemp(suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+class TestCustomWordlist(unittest.TestCase):
+    def test_load_skips_blanks_and_comments_and_dedupes(self):
+        path = _write_wordlist(
+            "# a comment\n\n  apple  \nbanana\n# another\napple\ncherry\n"
+        )
+        try:
+            self.assertEqual(pg.load_wordlist(path),
+                             ["apple", "banana", "cherry"])
+        finally:
+            os.unlink(path)
+
+    def test_load_missing_file(self):
+        with self.assertRaisesRegex(ValueError, "not found"):
+            pg.load_wordlist("/nonexistent/no-such-wordlist.txt")
+
+    def test_load_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(ValueError, "directory"):
+                pg.load_wordlist(d)
+
+    def test_load_empty_file(self):
+        path = _write_wordlist("")
+        try:
+            with self.assertRaisesRegex(ValueError, "no usable words"):
+                pg.load_wordlist(path)
+        finally:
+            os.unlink(path)
+
+    def test_load_only_comments(self):
+        path = _write_wordlist("# nothing here\n\n   \n# nope\n")
+        try:
+            with self.assertRaisesRegex(ValueError, "no usable words"):
+                pg.load_wordlist(path)
+        finally:
+            os.unlink(path)
+
+    def test_load_line_with_whitespace_rejected(self):
+        path = _write_wordlist("apple\ntwo words\nbanana\n")
+        try:
+            with self.assertRaisesRegex(ValueError, "line 2"):
+                pg.load_wordlist(path)
+        finally:
+            os.unlink(path)
+
+    def test_load_non_utf8_rejected(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(b"apple\n\xff\xfe\nbanana\n")
+            with self.assertRaisesRegex(ValueError, "not valid UTF-8"):
+                pg.load_wordlist(path)
+        finally:
+            os.unlink(path)
+
+    def test_passphrase_uses_only_custom_words(self):
+        words = ["red", "green", "blue"]
+        for _ in range(50):
+            phrase = pg.generate_passphrase(4, "-", words)
+            self.assertEqual(len(phrase.split("-")), 4)
+            for w in phrase.split("-"):
+                self.assertIn(w, words)
+
+    def test_passphrase_entropy_uses_custom_list_size(self):
+        # 8 words -> 3 bits/word; 4 words -> 12 bits total.
+        self.assertAlmostEqual(
+            pg.entropy_bits(8, 4), 4 * 3.0, places=9)
+
+    def test_example_wordlist_loads(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        words = pg.load_wordlist(os.path.join(here, "example-wordlist.txt"))
+        self.assertEqual(len(words), 24)
+        self.assertEqual(len(set(words)), 24)
+
+
+class TestCliWordlist(unittest.TestCase):
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_custom_wordlist(self):
+        path = _write_wordlist("alpha\nbeta\ngamma\ndelta\n")
+        try:
+            code, out, err = self._run_cli(
+                ["--passphrase", "--words", "3", "--wordlist", path])
+            self.assertEqual(code, 0)
+            words = out.strip().split("-")
+            self.assertEqual(len(words), 3)
+            for w in words:
+                self.assertIn(w, ["alpha", "beta", "gamma", "delta"])
+            self.assertIn("custom wordlist", err)
+            self.assertIn("4 words", err)
+        finally:
+            os.unlink(path)
+
+    def test_cli_wordlist_requires_passphrase(self):
+        code, _, err = self._run_cli(["--wordlist", "example-wordlist.txt"])
+        self.assertEqual(code, 2)
+        self.assertIn("--wordlist requires --passphrase", err)
+
+    def test_cli_wordlist_missing_file(self):
+        code, _, err = self._run_cli(
+            ["--passphrase", "--wordlist", "no-such-file.txt"])
+        self.assertEqual(code, 2)
+        self.assertIn("wordlist file not found", err)
+
+    def test_cli_wordlist_empty_file(self):
+        path = _write_wordlist("\n# only comments\n")
+        try:
+            code, _, err = self._run_cli(
+                ["--passphrase", "--wordlist", path])
+            self.assertEqual(code, 2)
+            self.assertIn("no usable words", err)
+        finally:
+            os.unlink(path)
+
+
+class TestPronounceableFix(unittest.TestCase):
+    """Regression: --pronounceable must honour --no-lowercase/--no-uppercase.
+
+    Bug (v1.1.0): with both letter cases disabled, generate_pronounceable()
+    still emitted capitalized syllables — the flags were silently ignored.
+    """
+
+    def test_both_cases_disabled_raises(self):
+        with self.assertRaisesRegex(ValueError, "need lowercase or uppercase"):
+            pg.generate_pronounceable(16, lowercase=False, uppercase=False)
+
+    def test_cli_both_cases_disabled_clean_error(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(["--pronounceable", "--no-lowercase",
+                                "--no-uppercase", "--length", "16"])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2)
+        self.assertIn("--pronounceable needs letters", err.getvalue())
+        self.assertEqual(out.getvalue(), "")  # no password printed
+
+    def test_uppercase_only_has_no_lowercase(self):
+        for _ in range(20):
+            pw, _ = pg.generate_pronounceable(
+                16, lowercase=False, uppercase=True,
+                digits=False, symbols=False)
+            self.assertEqual(len(pw), 16)
+            self.assertFalse(any(c.islower() for c in pw))
+
+    def test_lowercase_only_has_no_uppercase(self):
+        for _ in range(20):
+            pw, _ = pg.generate_pronounceable(
+                16, lowercase=True, uppercase=False,
+                digits=False, symbols=False)
+            self.assertEqual(len(pw), 16)
+            self.assertFalse(any(c.isupper() for c in pw))
+
+
+class TestRegression(unittest.TestCase):
+    def test_default_password_has_all_classes(self):
+        pool, groups = pg.build_charset(lowercase=True, uppercase=True,
+                                        digits=True, symbols=True)
+        for _ in range(50):
+            pw = pg.generate_password(16, pool, groups)
+            self.assertEqual(len(pw), 16)
+            self.assertTrue(any(c in string.ascii_lowercase for c in pw))
+            self.assertTrue(any(c in string.ascii_uppercase for c in pw))
+            self.assertTrue(any(c in string.digits for c in pw))
+            self.assertTrue(any(c in string.punctuation for c in pw))
+
+    def test_passphrase_ignores_length(self):
+        # --passphrase --length 0 used to fail; passphrases never use it.
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pg.main(["--passphrase", "--length", "0", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.getvalue().strip().split("-")), 4)
+
+    def test_empty_pool_rejected(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(["--no-lowercase", "--no-uppercase",
+                                "--no-digits", "--no-symbols"])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2)
+        self.assertIn("no character sets enabled", err.getvalue())
+
+    def test_count_bounds(self):
+        for bad in ("0", "101"):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = pg.main(["--count", bad])
+                except SystemExit as exc:
+                    code = exc.code
+            self.assertEqual(code, 2)
+
+    def test_entropy_basics(self):
+        self.assertEqual(pg.entropy_bits(94, 16), 16 * pg.entropy_bits(94, 1))
+        self.assertEqual(pg.entropy_bits(1, 10), 0.0)
+        self.assertEqual(pg.entropy_bits(0, 10), 0.0)
+        self.assertEqual(pg.entropy_bits(94, 0), 0.0)
+
+    def test_wordlist_deduped_size_used_for_entropy(self):
+        # Built-in list is deduplicated at import; entropy must use the
+        # deduplicated size, never the raw count.
+        self.assertEqual(len(pg.WORDLIST), len(set(pg.WORDLIST)))
+
+
+if __name__ == "__main__":
+    unittest.main()

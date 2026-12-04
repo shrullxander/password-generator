@@ -8,7 +8,9 @@ standard library only, fully offline.
 
 - Random passwords from `secrets` (a cryptographically secure RNG) —
   lowercase, uppercase, digits and symbols, each excludable.
-- Word-based passphrases from a built-in word list (no network fetch).
+- Word-based passphrases from a built-in word list (no network fetch),
+  or from your own wordlist file with `--wordlist FILE` (one word per
+  line; blank lines and `#` comments ignored).
 - Pronounceable passwords built from random syllables
   (`--pronounceable`) — easier to remember and type than random
   characters, with one digit and one symbol mixed in by default.
@@ -48,6 +50,9 @@ python3 password_generator.py --no-lowercase --no-uppercase --no-symbols --lengt
 # A 5-word passphrase, words joined by underscores
 python3 password_generator.py --passphrase --words 5 --separator _
 
+# A passphrase from your own wordlist file (see Custom wordlists)
+python3 password_generator.py --passphrase --words 6 --wordlist my-words.txt
+
 # A pronounceable 16-character password (syllables + digit + symbol)
 python3 password_generator.py --pronounceable
 
@@ -75,6 +80,7 @@ cleanly into other tools); the strength meter goes to **stderr**.
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--words N` | 4 | Words per passphrase (1–32) |
 | `--separator S` | `-` | Word separator for passphrases |
+| `--wordlist FILE` | — | Custom wordlist file for passphrases (requires `--passphrase`) |
 | `--quiet` | off | Suppress the strength meter |
 | `--version` | — | Print version and exit |
 
@@ -97,6 +103,34 @@ A default 16-character password from the full 94-character pool is
 about 105 bits ("Very strong"). A 4-word passphrase from the built-in
 ~2,050-word list is about 44 bits ("Fair") — use 6+ words for anything
 important (see below).
+
+## Custom wordlists
+
+`--passphrase --wordlist FILE` builds the passphrase from your own
+words instead of the built-in list — useful for Diceware-grade
+entropy with the full EFF large word list (7,776 words), or for a
+wordlist in your own language.
+
+Format: one word per line, UTF-8 text. Blank lines and comment lines
+(a `#` as the first non-whitespace character) are ignored, and
+duplicate words are removed — the strength meter uses the deduplicated
+list size, so the reported entropy is honest.
+
+```bash
+python3 password_generator.py --passphrase --words 5 --wordlist eff-large.txt
+```
+
+The file must exist and be readable; a missing, unreadable, non-UTF-8,
+or empty (no usable words) file fails with a clear error and exit code
+2, and a line containing whitespace is rejected with its line number.
+`--wordlist` without `--passphrase` is also an error — custom wordlists
+only apply to passphrases. A small sample file is included:
+[`example-wordlist.txt`](example-wordlist.txt).
+
+Entropy scales with list size: 5 words from a 7,776-word list is
+~65 bits ("Strong"), while 5 words from the 24-word sample file is
+only ~23 bits — fine for a demo, useless for a real account. Use a
+large list for anything important.
 
 ## Pronounceable passwords
 
@@ -134,8 +168,8 @@ exactly what was generated.
   download. A 4-word passphrase from it (~44 bits) is *not* as strong
   as the classic 4-word Diceware passphrase (~52 bits from a 7,776-word
   list). For real accounts, use `--words 6` or more (~66 bits) — or
-  swap in the full EFF large word list if you want Diceware-grade
-  entropy.
+  pass a bigger list with `--wordlist` (see Custom wordlists) if you
+  want Diceware-grade entropy.
 - **Entropy is an estimate, not a guarantee.** It assumes the attacker
   knows the generation method and the pool, and guesses uniformly at
   random. It says nothing about how the password is stored, whether a
