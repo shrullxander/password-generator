@@ -183,6 +183,81 @@ class TestPronounceableFix(unittest.TestCase):
             self.assertFalse(any(c.isupper() for c in pw))
 
 
+class TestCountBatch(unittest.TestCase):
+    """--count batch mode (v1.3.0): N passwords/passphrases at once.
+
+    The flag itself landed earlier, but batch output was only covered by
+    a bounds test (0/101 rejected); nothing verified N lines actually
+    come out. These tests pin the batch behaviour down.
+    """
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_count_prints_n_passwords(self):
+        code, out, _ = self._run_cli(
+            ["--length", "12", "--count", "5", "--quiet"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 5)
+        for line in lines:
+            self.assertEqual(len(line), 12)
+        self.assertEqual(len(set(lines)), 5)  # all distinct
+
+    def test_count_default_is_one(self):
+        code, out, _ = self._run_cli(["--length", "12", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_count_passphrase(self):
+        code, out, _ = self._run_cli(
+            ["--passphrase", "--words", "3", "--count", "3", "--quiet"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertEqual(len(line.split("-")), 3)
+
+    def test_count_pronounceable(self):
+        code, out, err = self._run_cli(
+            ["--pronounceable", "--length", "16", "--count", "3",
+             "--no-symbols", "--no-digits"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertEqual(len(line), 16)
+        # Batch meter describes the whole batch, not one password.
+        self.assertIn("weakest", err)
+
+    def test_count_meter_on_stderr(self):
+        code, out, err = self._run_cli(["--length", "16", "--count", "3"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 3)
+        self.assertIn("bits of entropy", err)
+
+    def test_pronounceable_batch_meter_reports_weakest(self):
+        """Regression: the meter used to print only the LAST password's
+        bits. With stubbed entropies 50/30/40 it must report ~30."""
+        real = pg.generate_pronounceable
+        bits_iter = iter([50.0, 30.0, 40.0])
+        try:
+            pg.generate_pronounceable = lambda *a, **k: ("x" * 16, next(bits_iter))
+            code, out, err = self._run_cli(
+                ["--pronounceable", "--length", "16", "--count", "3"])
+        finally:
+            pg.generate_pronounceable = real
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 3)
+        self.assertIn("~30 bits", err)
+
+
 class TestRegression(unittest.TestCase):
     def test_default_password_has_all_classes(self):
         pool, groups = pg.build_charset(lowercase=True, uppercase=True,

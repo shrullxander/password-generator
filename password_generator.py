@@ -20,7 +20,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Built-in word list (EFF-style, small).
@@ -407,9 +407,14 @@ def main(argv: list[str] | None = None) -> int:
                        "syllables (use --no-digits/--no-symbols instead, "
                        "or drop --pronounceable for a digits/symbols-only "
                        "password)")
-        bits = 0.0
+        # Each password draws a different number of syllables, so their
+        # entropy differs. The meter must describe the whole batch, not
+        # just the last password drawn: report the weakest one. (Before
+        # this fix the loop overwrote `bits` each iteration and the meter
+        # printed only the last password's entropy.)
+        min_bits: float | None = None
         for _ in range(args.count):
-            password, bits = generate_pronounceable(
+            password, pw_bits = generate_pronounceable(
                 args.length,
                 lowercase=not args.no_lowercase,
                 uppercase=not args.no_uppercase,
@@ -417,10 +422,18 @@ def main(argv: list[str] | None = None) -> int:
                 symbols=not args.no_symbols,
             )
             print(password)
+            min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
         if not args.quiet:
-            print(f"# pronounceable password: length {args.length}, "
-                  f"syllable-based — {strength_line(bits)}",
-                  file=sys.stderr)
+            assert min_bits is not None  # count >= 1, loop always runs
+            if args.count == 1:
+                print(f"# pronounceable password: length {args.length}, "
+                      f"syllable-based — {strength_line(min_bits)}",
+                      file=sys.stderr)
+            else:
+                print(f"# pronounceable passwords: {args.count} x length "
+                      f"{args.length}, syllable-based — weakest "
+                      f"{strength_line(min_bits)}",
+                      file=sys.stderr)
         return 0
 
     bits = entropy_bits(len(pool), args.length)

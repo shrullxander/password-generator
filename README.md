@@ -66,6 +66,12 @@ python3 password_generator.py --passphrase --words 6 --quiet
 Passwords are printed to **stdout** (one per line, so output pipes
 cleanly into other tools); the strength meter goes to **stderr**.
 
+With `--count N`, N passwords are printed (one per line). The meter on
+stderr describes the whole batch: for random passwords and passphrases
+every item has the same entropy, so one figure covers them all; for
+`--pronounceable` each password's entropy differs slightly, so the
+meter reports the weakest of the batch.
+
 ### Options
 
 | Flag | Default | Meaning |
