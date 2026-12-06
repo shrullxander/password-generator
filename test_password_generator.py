@@ -7,6 +7,7 @@ Run:  python3 -m unittest test_password_generator -v
 import io
 import os
 import string
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -256,6 +257,50 @@ class TestCountBatch(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(out.splitlines()), 3)
         self.assertIn("~30 bits", err)
+
+
+class TestStrengthLabel(unittest.TestCase):
+    """Strength label (v1.4.0): WEAK / OK / STRONG next to the meter."""
+
+    def test_label_thresholds(self):
+        self.assertEqual(pg.strength_label(0), "WEAK")
+        self.assertEqual(pg.strength_label(35.9), "WEAK")
+        self.assertEqual(pg.strength_label(36), "OK")
+        self.assertEqual(pg.strength_label(79.9), "OK")
+        self.assertEqual(pg.strength_label(80), "STRONG")
+        self.assertEqual(pg.strength_label(200), "STRONG")
+
+    def test_label_matches_rating_tiers(self):
+        # Very weak (20) -> WEAK; Fair (50) and Strong (70) -> OK;
+        # Very strong (100) -> STRONG.
+        self.assertEqual(pg.strength_label(20), "WEAK")
+        self.assertEqual(pg.strength_label(50), "OK")
+        self.assertEqual(pg.strength_label(70), "OK")
+        self.assertEqual(pg.strength_label(100), "STRONG")
+
+    def test_meter_line_carries_label(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pg.main(["--length", "16"])
+        self.assertEqual(code, 0)
+        self.assertRegex(err.getvalue(), r"\[(WEAK|OK|STRONG)\]")
+
+    def test_meter_follows_passwords_in_merged_output(self):
+        # Regression: with stdout+stderr merged (2>&1 / one log file),
+        # the meter used to print BEFORE the passwords because stdout
+        # is block-buffered when piped. It must come after them.
+        proc = subprocess.run(
+            [sys.executable, "password_generator.py",
+             "--length", "16", "--count", "3"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True,
+            cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(proc.returncode, 0)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[-1].startswith("#"))
+        for line in lines[:-1]:
+            self.assertEqual(len(line), 16)
 
 
 class TestRegression(unittest.TestCase):

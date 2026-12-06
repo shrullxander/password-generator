@@ -96,14 +96,20 @@ Entropy is estimated as `length × log2(pool size)` for passwords and
 `words × log2(word-list size)` for passphrases, assuming a uniform
 random choice from the pool — which is what `secrets` gives you.
 
-| Bits | Rating |
-| --- | --- |
-| < 28 | Very weak |
-| 28–35 | Weak |
-| 36–59 | Fair |
-| 60–79 | Strong |
-| 80–127 | Very strong |
-| ≥ 128 | Excellent |
+| Bits | Rating | Label |
+| --- | --- | --- |
+| < 28 | Very weak | WEAK |
+| 28–35 | Weak | WEAK |
+| 36–59 | Fair | OK |
+| 60–79 | Strong | OK |
+| 80–127 | Very strong | STRONG |
+| ≥ 128 | Excellent | STRONG |
+
+The meter line also carries the short label in brackets, e.g.
+`~105 bits of entropy — Very strong [STRONG]`, so a quick glance (or
+a script grepping stderr) can tell a usable password from a weak one.
+The label is part of the meter only; `--quiet` suppresses the whole
+meter, label included.
 
 A default 16-character password from the full 94-character pool is
 about 105 bits ("Very strong"). A 4-word passphrase from the built-in

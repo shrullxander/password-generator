@@ -20,7 +20,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # ---------------------------------------------------------------------------
 # Built-in word list (EFF-style, small).
@@ -109,8 +109,37 @@ def rating(bits: float) -> str:
     return "Excellent"
 
 
+def strength_label(bits: float) -> str:
+    """Short 3-tier label for the entropy meter: WEAK / OK / STRONG.
+
+    Aligned with rating(): Very weak and Weak -> WEAK, Fair and
+    Strong -> OK, Very strong and Excellent -> STRONG. The label is
+    printed in brackets next to the meter so a quick glance (or a
+    script grepping stderr) can tell a usable password from a weak
+    one without parsing the full rating text.
+    """
+    if bits < 36:
+        return "WEAK"
+    if bits < 80:
+        return "OK"
+    return "STRONG"
+
+
 def strength_line(bits: float) -> str:
-    return f"~{bits:.0f} bits of entropy — {rating(bits)}"
+    return (f"~{bits:.0f} bits of entropy — {rating(bits)} "
+            f"[{strength_label(bits)}]")
+
+
+def _print_meter(text: str) -> None:
+    """Print a meter line to stderr, after the passwords on stdout.
+
+    stdout is block-buffered when redirected, so without an explicit
+    flush the stderr meter could appear *before* the passwords in
+    merged output (``2>&1`` or a log file). Flushing first keeps the
+    printed order: passwords, then meter.
+    """
+    sys.stdout.flush()
+    print(text, file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -376,10 +405,9 @@ def main(argv: list[str] | None = None) -> int:
         for _ in range(args.count):
             print(generate_passphrase(args.words, args.separator, wordlist))
         if not args.quiet:
-            print(f"# passphrase: {args.words} "
-                  f"{_plural(args.words, 'word')} from the {list_desc} "
-                  f"— {strength_line(bits)}",
-                  file=sys.stderr)
+            _print_meter(f"# passphrase: {args.words} "
+                         f"{_plural(args.words, 'word')} from the {list_desc} "
+                         f"— {strength_line(bits)}")
         return 0
 
     # --length is only meaningful for password modes. It used to be
@@ -426,22 +454,20 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet:
             assert min_bits is not None  # count >= 1, loop always runs
             if args.count == 1:
-                print(f"# pronounceable password: length {args.length}, "
-                      f"syllable-based — {strength_line(min_bits)}",
-                      file=sys.stderr)
+                _print_meter(f"# pronounceable password: length {args.length}, "
+                             f"syllable-based — {strength_line(min_bits)}")
             else:
-                print(f"# pronounceable passwords: {args.count} x length "
-                      f"{args.length}, syllable-based — weakest "
-                      f"{strength_line(min_bits)}",
-                      file=sys.stderr)
+                _print_meter(f"# pronounceable passwords: {args.count} x length "
+                             f"{args.length}, syllable-based — weakest "
+                             f"{strength_line(min_bits)}")
         return 0
 
     bits = entropy_bits(len(pool), args.length)
     for _ in range(args.count):
         print(generate_password(args.length, pool, groups))
     if not args.quiet:
-        print(f"# password: length {args.length}, {len(pool)}-char pool "
-              f"— {strength_line(bits)}", file=sys.stderr)
+        _print_meter(f"# password: length {args.length}, {len(pool)}-char pool "
+                     f"— {strength_line(bits)}")
     return 0
 
 
