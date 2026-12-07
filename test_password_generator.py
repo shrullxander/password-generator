@@ -356,5 +356,86 @@ class TestRegression(unittest.TestCase):
         self.assertEqual(len(pg.WORDLIST), len(set(pg.WORDLIST)))
 
 
+class TestNoAmbiguous(unittest.TestCase):
+    """--no-ambiguous (v1.5.0): drop look-alike chars from passwords."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_charset_excludes_lookalikes(self):
+        pool, groups = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True,
+            exclude_ambiguous=True)
+        self.assertEqual(len(pool), 25 + 24 + 8 + 31)  # 88
+        for ch in pg.AMBIGUOUS_CHARS:
+            self.assertNotIn(ch, pool)
+            for group in groups:
+                self.assertNotIn(ch, group)
+
+    def test_generated_passwords_have_no_lookalikes(self):
+        pool, groups = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True,
+            exclude_ambiguous=True)
+        for _ in range(200):
+            pw = pg.generate_password(16, pool, groups)
+            self.assertFalse(any(c in pg.AMBIGUOUS_CHARS for c in pw))
+
+    def test_cli_flag_and_meter(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--no-ambiguous"])
+        self.assertEqual(code, 0)
+        pw = out.strip()
+        self.assertEqual(len(pw), 16)
+        self.assertFalse(any(c in pg.AMBIGUOUS_CHARS for c in pw))
+        self.assertIn("88-char pool", err)
+        self.assertIn("ambiguous characters excluded", err)
+
+    def test_rejected_with_passphrase_and_pronounceable(self):
+        for mode in (["--passphrase"], ["--pronounceable"]):
+            code, out, err = self._run_cli(mode + ["--no-ambiguous"])
+            self.assertEqual(code, 2)
+            self.assertIn("--no-ambiguous only applies to random passwords",
+                          err)
+            self.assertEqual(out, "")
+
+
+class TestIgnoredFlagsRejected(unittest.TestCase):
+    """--words/--separator outside --passphrase used to be silently
+    ignored (v1.5.0 fix): the flag is now rejected with a clean error."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_separator_rejected_without_passphrase(self):
+        code, out, err = self._run_cli(["--separator", "_", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--separator only apply with --passphrase", err)
+        self.assertEqual(out, "")
+
+    def test_words_rejected_without_passphrase(self):
+        code, out, err = self._run_cli(["--words", "5", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--words only apply with --passphrase", err)
+        self.assertEqual(out, "")
+
+    def test_passphrase_defaults_unchanged(self):
+        # Defaults survive the change: 4 words joined by '-'.
+        code, out, err = self._run_cli(["--passphrase", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().split("-")), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ Usage:
     python password_generator.py                  # one 16-char password
     python password_generator.py --length 24 --count 5
     python password_generator.py --no-symbols --no-digits
+    python password_generator.py --length 24 --no-ambiguous
     python password_generator.py --passphrase --words 5 --separator _
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
@@ -20,7 +21,13 @@ import secrets
 import string
 import sys
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
+
+#: Characters that look alike in many fonts (lowercase L, capital i,
+#: digit one, capital O, digit zero, vertical bar). --no-ambiguous
+#: removes them from random passwords so a password read off a screen
+#: or a printout cannot be mistyped as its look-alike.
+AMBIGUOUS_CHARS = "lI1O0|"
 
 # ---------------------------------------------------------------------------
 # Built-in word list (EFF-style, small).
@@ -151,9 +158,17 @@ def build_charset(
     uppercase: bool,
     digits: bool,
     symbols: bool,
+    exclude_ambiguous: bool = False,
 ) -> tuple[str, list[str]]:
     """Return (pool, required_groups). Each required group contributes
-    at least one character to the password when length allows."""
+    at least one character to the password when length allows.
+
+    With ``exclude_ambiguous=True`` the look-alike characters
+    ``l I 1 O 0 |`` are removed from every group, so a generated
+    password can never contain a character that is easily confused
+    with another. No group becomes empty from this: lowercase keeps
+    25 letters, uppercase 24, digits 8, symbols 31.
+    """
     groups: list[str] = []
     if lowercase:
         groups.append(string.ascii_lowercase)
@@ -163,6 +178,15 @@ def build_charset(
         groups.append(string.digits)
     if symbols:
         groups.append(string.punctuation)
+    if exclude_ambiguous:
+        groups = [g.translate(str.maketrans("", "", AMBIGUOUS_CHARS))
+                  for g in groups]
+        for group in groups:
+            if not group:
+                raise ValueError(
+                    "excluding ambiguous characters leaves a character "
+                    "set empty; enable another character set"
+                )
     return "".join(groups), groups
 
 
@@ -345,15 +369,22 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="exclude digits")
     p.add_argument("--no-symbols", action="store_true",
                    help="exclude symbols/punctuation")
+    p.add_argument("--no-ambiguous", action="store_true",
+                   help="exclude look-alike characters (l, I, 1, O, 0, |) "
+                   "from random passwords; not valid with --passphrase or "
+                   "--pronounceable, whose words and syllables contain "
+                   "those letters by design")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
     mode.add_argument("--pronounceable", action="store_true",
                       help="generate a syllable-based pronounceable password")
-    p.add_argument("--words", type=int, default=4,
-                   help="number of words in a passphrase (default: 4)")
-    p.add_argument("--separator", default="-",
-                   help="word separator for passphrases (default: '-')")
+    p.add_argument("--words", type=int, default=None,
+                   help="number of words in a passphrase (default: 4); "
+                   "only applies with --passphrase")
+    p.add_argument("--separator", default=None,
+                   help="word separator for passphrases (default: '-'); "
+                   "only applies with --passphrase")
     p.add_argument("--wordlist", metavar="FILE", default=None,
                    help="custom wordlist file for passphrases (one word per "
                    "line; blank lines and #-comments ignored). "
@@ -386,10 +417,32 @@ def main(argv: list[str] | None = None) -> int:
         raise fail("--wordlist requires --passphrase: custom wordlists "
                    "only apply to passphrases")
 
+    # --words/--separator only apply to passphrases. They used to be
+    # silently ignored in password modes, so `--separator _` printed a
+    # random password and the user never learned the flag did nothing.
+    if not args.passphrase:
+        ignored = []
+        if args.words is not None:
+            ignored.append("--words")
+        if args.separator is not None:
+            ignored.append("--separator")
+        if ignored:
+            raise fail(f"{' and '.join(ignored)} only apply with "
+                       f"--passphrase: random and pronounceable passwords "
+                       f"have no words to count or separate")
+
+    if args.no_ambiguous and (args.passphrase or args.pronounceable):
+        raise fail("--no-ambiguous only applies to random passwords: "
+                   "passphrase words and pronounceable syllables contain "
+                   "look-alike letters (l, o, i, ...) by design, so there "
+                   "is nothing to exclude there")
+
     if args.passphrase:
-        if args.words < 1:
+        words = args.words if args.words is not None else 4
+        separator = args.separator if args.separator is not None else "-"
+        if words < 1:
             raise fail("--words must be at least 1")
-        if args.words > 32:
+        if words > 32:
             raise fail("--words must be at most 32")
         if args.wordlist is not None:
             try:
@@ -401,12 +454,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             wordlist = WORDLIST
             list_desc = f"built-in {len(WORDLIST)}-word list"
-        bits = entropy_bits(len(wordlist), args.words)
+        bits = entropy_bits(len(wordlist), words)
         for _ in range(args.count):
-            print(generate_passphrase(args.words, args.separator, wordlist))
+            print(generate_passphrase(words, separator, wordlist))
         if not args.quiet:
-            _print_meter(f"# passphrase: {args.words} "
-                         f"{_plural(args.words, 'word')} from the {list_desc} "
+            _print_meter(f"# passphrase: {words} "
+                         f"{_plural(words, 'word')} from the {list_desc} "
                          f"— {strength_line(bits)}")
         return 0
 
@@ -423,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         uppercase=not args.no_uppercase,
         digits=not args.no_digits,
         symbols=not args.no_symbols,
+        exclude_ambiguous=args.no_ambiguous,
     )
     if not pool:
         raise fail("no character sets enabled: "
@@ -466,8 +520,10 @@ def main(argv: list[str] | None = None) -> int:
     for _ in range(args.count):
         print(generate_password(args.length, pool, groups))
     if not args.quiet:
-        _print_meter(f"# password: length {args.length}, {len(pool)}-char pool "
-                     f"— {strength_line(bits)}")
+        ambiguous_note = (" (ambiguous characters excluded)"
+                          if args.no_ambiguous else "")
+        _print_meter(f"# password: length {args.length}, {len(pool)}-char pool"
+                     f"{ambiguous_note} — {strength_line(bits)}")
     return 0
 
 

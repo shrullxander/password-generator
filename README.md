@@ -15,6 +15,11 @@ standard library only, fully offline.
   (`--pronounceable`) — easier to remember and type than random
   characters, with one digit and one symbol mixed in by default.
 - Strength meter: entropy estimate in bits plus a plain-language rating.
+- `--no-ambiguous` drops look-alike characters (`l`, `I`, `1`, `O`, `0`,
+  `|`) from random passwords, so a password read off a screen or a
+  printout cannot be mistyped as its look-alike. It does not apply to
+  `--passphrase` or `--pronounceable`, whose words and syllables contain
+  those letters by design.
 - When the length allows it, every generated password contains at least
   one character from each enabled character class.
 
@@ -43,6 +48,9 @@ python3 password_generator.py --length 24 --count 5
 
 # Letters and digits only (no symbols)
 python3 password_generator.py --no-symbols
+
+# No look-alike characters (l, I, 1, O, 0, |) — for passwords read off a screen
+python3 password_generator.py --length 24 --no-ambiguous
 
 # Digits only, 8 characters (e.g. a PIN — see Honest limits)
 python3 password_generator.py --no-lowercase --no-uppercase --no-symbols --length 8
@@ -82,6 +90,7 @@ meter reports the weakest of the batch.
 | `--no-uppercase` | off | Exclude uppercase letters |
 | `--no-digits` | off | Exclude digits |
 | `--no-symbols` | off | Exclude symbols/punctuation |
+| `--no-ambiguous` | off | Exclude look-alike characters (`l`, `I`, `1`, `O`, `0`, `\|`) from random passwords; not valid with `--passphrase`/`--pronounceable` |
 | `--passphrase` | off | Generate a word passphrase instead |
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--words N` | 4 | Words per passphrase (1–32) |
