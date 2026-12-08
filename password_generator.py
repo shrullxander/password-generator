@@ -11,6 +11,7 @@ Usage:
     python password_generator.py --passphrase --words 5 --separator _
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
+    python password_generator.py --pattern "Cvcv-nnnn"
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -213,6 +214,108 @@ def generate_passphrase(words: int, separator: str,
 
 
 # ---------------------------------------------------------------------------
+# Custom patterns (--pattern)
+#
+# A template string where each placeholder draws one random character
+# from its set and every other character passes through literally, so
+# the shape of the password is fixed while its content stays random:
+# "Cvcv-nnnn" gives e.g. "Boru-4821", "ss-nn" gives e.g. "@#-73".
+# A backslash escapes a placeholder (or a backslash), so "\C" is a
+# literal "C" and "\\" is a literal backslash.
+# ---------------------------------------------------------------------------
+_VOWELS_LOWER = "aeiou"
+_VOWELS_UPPER = "AEIOU"
+_PATTERN_PLACEHOLDERS = "CcVvnsx*"
+
+# Placeholder -> what it needs, for the error when its set is disabled.
+_PATTERN_NEEDS = {
+    "C": "uppercase letters (--no-uppercase disables them)",
+    "c": "lowercase letters (--no-lowercase disables them)",
+    "V": "uppercase vowels (--no-uppercase disables them)",
+    "v": "lowercase vowels (--no-lowercase disables them)",
+    "n": "digits (--no-digits disables them)",
+    "s": "symbols (--no-symbols disables them)",
+    "x": "letters (--no-lowercase and --no-uppercase together disable them)",
+    "*": "characters (all character sets are disabled)",
+}
+
+
+def generate_pattern(pattern: str, *, lowercase: bool = True,
+                     uppercase: bool = True, digits: bool = True,
+                     symbols: bool = True,
+                     exclude_ambiguous: bool = False) -> tuple[str, float]:
+    """A password from a custom template plus its entropy in bits.
+
+    Placeholders: ``C`` uppercase letter, ``c`` lowercase letter,
+    ``v`` lowercase vowel, ``V`` uppercase vowel, ``n`` digit,
+    ``s`` symbol, ``x`` any letter, ``*`` any character from the
+    enabled pool. Any other character is copied literally; a backslash
+    escapes a placeholder (``\\C`` is a literal ``C``). Literal
+    characters contribute 0 bits; each placeholder contributes
+    log2(the size of its set).
+
+    A placeholder whose character set is disabled raises ValueError
+    with a plain-language message instead of silently drawing from
+    another set, and --no-ambiguous strips the look-alikes from the
+    placeholder sets too. Empty patterns and patterns longer than
+    256 characters are rejected.
+    """
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+
+    def clean(chars: str) -> str:
+        if exclude_ambiguous:
+            chars = chars.translate(str.maketrans("", "", AMBIGUOUS_CHARS))
+        return chars
+
+    pools: dict[str, str] = {}
+    if uppercase:
+        pools["C"] = clean(string.ascii_uppercase)
+        pools["V"] = clean(_VOWELS_UPPER)
+    if lowercase:
+        pools["c"] = clean(string.ascii_lowercase)
+        pools["v"] = clean(_VOWELS_LOWER)
+    if lowercase or uppercase:
+        letters = (string.ascii_lowercase if lowercase else "") \
+            + (string.ascii_uppercase if uppercase else "")
+        pools["x"] = clean(letters)
+    if digits:
+        pools["n"] = clean(string.digits)
+    if symbols:
+        pools["s"] = clean(string.punctuation)
+    pool, _groups = build_charset(
+        lowercase=lowercase, uppercase=uppercase, digits=digits,
+        symbols=symbols, exclude_ambiguous=exclude_ambiguous)
+    if pool:
+        pools["*"] = pool
+
+    chars: list[str] = []
+    bits = 0.0
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            chars.append(pattern[i + 1])
+            i += 2
+            continue
+        if ch in _PATTERN_PLACEHOLDERS:
+            choices = pools.get(ch)
+            if not choices:
+                raise ValueError(
+                    f"pattern placeholder {ch!r} needs "
+                    f"{_PATTERN_NEEDS[ch]}")
+            chars.append(secrets.choice(choices))
+            bits += math.log2(len(choices))
+        else:
+            chars.append(ch)
+        i += 1
+    if len(chars) > 256:
+        raise ValueError(
+            f"pattern is too long: {len(chars)} characters (max 256)")
+    return "".join(chars), bits
+
+
+# ---------------------------------------------------------------------------
 # Pronounceable passwords (syllable-based)
 #
 # Passwords are built from random syllables (onset + vowel + optional
@@ -304,11 +407,11 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
             "pronounceable passwords need lowercase or uppercase enabled: "
             "syllables are letters, and both letter cases are disabled"
         )
-    extra_sets: list[str] = []
+    extra_sets: list[tuple[str, str]] = []
     if digits:
-        extra_sets.append(string.digits)
+        extra_sets.append(("digits", string.digits))
     if symbols:
-        extra_sets.append(string.punctuation)
+        extra_sets.append(("symbols", string.punctuation))
     # Keep at least one syllable character even for tiny lengths.
     n_extras = min(len(extra_sets), max(0, length - 1))
     base_len = length - n_extras
@@ -335,16 +438,23 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
         bits += math.log2(len(syllables))
     chars = list("".join(syllables)[:base_len])
 
-    for charset in extra_sets[:n_extras]:
+    inserted: set[str] = set()
+    for name, charset in extra_sets[:n_extras]:
         chars.insert(secrets.randbelow(len(chars) + 1),
                      secrets.choice(charset))
+        inserted.add(name)
         bits += math.log2(len(charset)) + math.log2(len(chars))
-    # The password is a string over the enabled alphabet, so its entropy
-    # cannot exceed length * log2(alphabet size). This binds only for
-    # tiny lengths, where the truncated last syllable's choices would
-    # otherwise overstate the bits (e.g. 12 bits claimed for 1 char).
+    # The password is a string over the alphabet actually present in
+    # it, so its entropy cannot exceed length * log2(that alphabet).
+    # Only sets that were really inserted count: for tiny lengths the
+    # digit/symbol extras are dropped (at least one syllable character
+    # is always kept), so e.g. a 1-char password is just one letter and
+    # its cap is log2(52), not log2(94). (Before this fix the cap
+    # counted digits and symbols even when none was inserted, and the
+    # meter overstated the bits for lengths 1–2.)
     alphabet = (26 if lowercase else 0) + (26 if uppercase else 0) \
-        + (10 if digits else 0) + (len(string.punctuation) if symbols else 0)
+        + (10 if "digits" in inserted else 0) \
+        + (len(string.punctuation) if "symbols" in inserted else 0)
     bits = min(bits, length * math.log2(alphabet))
     return "".join(chars), bits
 
@@ -357,7 +467,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="password_generator.py",
         description="Generate strong passwords and passphrases (stdlib only, offline).",
     )
-    p.add_argument("--length", type=int, default=16,
+    p.add_argument("--length", type=int, default=None,
                    help="password length (default: 16)")
     p.add_argument("--count", type=int, default=1,
                    help="how many passwords to generate (default: 1)")
@@ -371,14 +481,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="exclude symbols/punctuation")
     p.add_argument("--no-ambiguous", action="store_true",
                    help="exclude look-alike characters (l, I, 1, O, 0, |) "
-                   "from random passwords; not valid with --passphrase or "
-                   "--pronounceable, whose words and syllables contain "
-                   "those letters by design")
+                   "from random passwords and --pattern output; not valid "
+                   "with --passphrase or --pronounceable, whose words and "
+                   "syllables contain those letters by design")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
     mode.add_argument("--pronounceable", action="store_true",
                       help="generate a syllable-based pronounceable password")
+    mode.add_argument("--pattern", metavar="TEMPLATE", default=None,
+                      help="generate a password from a custom template: "
+                      "C=uppercase letter, c=lowercase letter, "
+                      "v=lowercase vowel, V=uppercase vowel, n=digit, "
+                      "s=symbol, x=any letter, *=any character; other "
+                      "characters are literal, backslash escapes a "
+                      "placeholder (e.g. Cvcv-nnnn)")
     p.add_argument("--words", type=int, default=None,
                    help="number of words in a passphrase (default: 4); "
                    "only applies with --passphrase")
@@ -466,9 +583,19 @@ def main(argv: list[str] | None = None) -> int:
     # --length is only meaningful for password modes. It used to be
     # validated before the mode branch, so `--passphrase --length 0`
     # failed even though passphrases never use --length.
-    if args.length < 1:
+    #
+    # --pattern sets its own length from the template, so an explicit
+    # --length with it is rejected rather than silently ignored (the
+    # same rule as --words/--separator outside --passphrase). The
+    # default is None so an explicit --length can be told apart from
+    # the default 16.
+    if args.pattern is not None and args.length is not None:
+        raise fail("--length does not apply with --pattern: the pattern "
+                   "sets the length")
+    length = 16 if args.length is None else args.length
+    if length < 1:
         raise fail("--length must be at least 1")
-    if args.length > 256:
+    if length > 256:
         raise fail("--length must be at most 256")
 
     pool, groups = build_charset(
@@ -481,6 +608,37 @@ def main(argv: list[str] | None = None) -> int:
     if not pool:
         raise fail("no character sets enabled: "
                    "you disabled lowercase, uppercase, digits and symbols")
+
+    if args.pattern is not None:
+        # A placeholder whose set is disabled raises ValueError; the
+        # check runs before any password is printed, so a bad template
+        # fails cleanly with no partial output.
+        try:
+            passwords = [generate_pattern(
+                args.pattern,
+                lowercase=not args.no_lowercase,
+                uppercase=not args.no_uppercase,
+                digits=not args.no_digits,
+                symbols=not args.no_symbols,
+                exclude_ambiguous=args.no_ambiguous,
+            ) for _ in range(args.count)]
+        except ValueError as exc:
+            raise fail(str(exc))
+        # Every draw from one template has the same entropy (same
+        # placeholder sets), so one figure covers the whole batch.
+        password, bits = passwords[0]
+        for password, _ in passwords:
+            print(password)
+        if not args.quiet:
+            if args.count == 1:
+                _print_meter(f"# pattern password: template "
+                             f"{args.pattern!r} (length {len(password)}) — "
+                             f"{strength_line(bits)}")
+            else:
+                _print_meter(f"# pattern passwords: {args.count} x template "
+                             f"{args.pattern!r} (length {len(password)}) — "
+                             f"{strength_line(bits)}")
+        return 0
 
     if args.pronounceable:
         if args.no_lowercase and args.no_uppercase:
@@ -497,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
         min_bits: float | None = None
         for _ in range(args.count):
             password, pw_bits = generate_pronounceable(
-                args.length,
+                length,
                 lowercase=not args.no_lowercase,
                 uppercase=not args.no_uppercase,
                 digits=not args.no_digits,
@@ -508,21 +666,21 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet:
             assert min_bits is not None  # count >= 1, loop always runs
             if args.count == 1:
-                _print_meter(f"# pronounceable password: length {args.length}, "
+                _print_meter(f"# pronounceable password: length {length}, "
                              f"syllable-based — {strength_line(min_bits)}")
             else:
                 _print_meter(f"# pronounceable passwords: {args.count} x length "
-                             f"{args.length}, syllable-based — weakest "
+                             f"{length}, syllable-based — weakest "
                              f"{strength_line(min_bits)}")
         return 0
 
-    bits = entropy_bits(len(pool), args.length)
+    bits = entropy_bits(len(pool), length)
     for _ in range(args.count):
-        print(generate_password(args.length, pool, groups))
+        print(generate_password(length, pool, groups))
     if not args.quiet:
         ambiguous_note = (" (ambiguous characters excluded)"
                           if args.no_ambiguous else "")
-        _print_meter(f"# password: length {args.length}, {len(pool)}-char pool"
+        _print_meter(f"# password: length {length}, {len(pool)}-char pool"
                      f"{ambiguous_note} — {strength_line(bits)}")
     return 0
 

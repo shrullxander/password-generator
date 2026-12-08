@@ -14,6 +14,9 @@ standard library only, fully offline.
 - Pronounceable passwords built from random syllables
   (`--pronounceable`) — easier to remember and type than random
   characters, with one digit and one symbol mixed in by default.
+- Custom templates with `--pattern TEMPLATE` — fix the shape of the
+  password (`Cvcv-nnnn` → e.g. `Boru-4821`) while every placeholder
+  still draws randomly; see Custom patterns below.
 - Strength meter: entropy estimate in bits plus a plain-language rating.
 - `--no-ambiguous` drops look-alike characters (`l`, `I`, `1`, `O`, `0`,
   `|`) from random passwords, so a password read off a screen or a
@@ -67,6 +70,13 @@ python3 password_generator.py --pronounceable
 # A pronounceable password, letters only, 20 characters
 python3 password_generator.py --pronounceable --length 20 --no-digits --no-symbols
 
+# A password from a custom template: uppercase, vowel, lowercase,
+# vowel, then a dash and four digits (e.g. Boru-4821)
+python3 password_generator.py --pattern "Cvcv-nnnn"
+
+# Three template passwords, symbols only in the template's fixed spots
+python3 password_generator.py --pattern "ss-nn" --count 3
+
 # Passphrases only, no strength meter on stderr
 python3 password_generator.py --passphrase --words 6 --quiet
 ```
@@ -93,6 +103,7 @@ meter reports the weakest of the batch.
 | `--no-ambiguous` | off | Exclude look-alike characters (`l`, `I`, `1`, `O`, `0`, `\|`) from random passwords; not valid with `--passphrase`/`--pronounceable` |
 | `--passphrase` | off | Generate a word passphrase instead |
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
+| `--pattern TEMPLATE` | — | Generate a password from a custom template (see Custom patterns); mutually exclusive with `--passphrase`/`--pronounceable`, and `--length` does not apply with it |
 | `--words N` | 4 | Words per passphrase (1–32) |
 | `--separator S` | `-` | Word separator for passphrases |
 | `--wordlist FILE` | — | Custom wordlist file for passphrases (requires `--passphrase`) |
@@ -175,6 +186,52 @@ password is typically around 70 bits ("Strong", usually 60–90), versus
 longer length (20+ characters, typically ~85–90 bits, "Very strong")
 for anything important — the strength meter reports the estimate for
 exactly what was generated.
+
+Fixed in v1.6.0: the entropy cap used to count digits and symbols even
+when no digit or symbol was actually inserted, so very short
+pronounceable passwords overstated their bits (a 1-character password
+claimed ~6.55 bits; the true maximum for one letter is ~5.70). The cap
+now counts only the character sets present in the generated password.
+
+## Custom patterns
+
+`--pattern TEMPLATE` generates a password with a fixed shape: each
+placeholder in the template draws one random character from its set,
+and every other character passes through literally. Useful when a site
+demands a specific format — a capital letter first, a digit at the
+end, a dash in the middle — without giving up randomness.
+
+| Placeholder | Draws from |
+| --- | --- |
+| `C` | Uppercase letter (A–Z) |
+| `c` | Lowercase letter (a–z) |
+| `v` | Lowercase vowel (a, e, i, o, u) |
+| `V` | Uppercase vowel (A, E, I, O, U) |
+| `n` | Digit (0–9) |
+| `s` | Symbol/punctuation |
+| `x` | Any letter (upper- or lowercase) |
+| `*` | Any character from the enabled pool |
+
+```bash
+python3 password_generator.py --pattern "Cvcv-nnnn"   # e.g. Boru-4821
+python3 password_generator.py --pattern "xx-nnnn-ss"   # e.g. Qw-7319-@#
+python3 password_generator.py --pattern "CvcvCvcv"     # e.g. BoruKendo
+```
+
+A backslash escapes a placeholder (or a backslash), so `\C` is a
+literal `C` and `\\` is a literal backslash. The usual flags apply:
+`--no-digits` makes `n` an error instead of silently drawing from
+another set, `--no-ambiguous` strips look-alikes from the placeholder
+sets too, and `--count N` prints N passwords from the same template.
+`--length` does not apply — the template sets the length — and
+`--pattern` cannot be combined with `--passphrase` or
+`--pronounceable`.
+
+Entropy is the sum of `log2` of each placeholder's set size; literal
+characters add nothing, so a template of mostly literals is weak by
+construction and the meter will say so — `Cvcv-nnnn` is only ~27 bits
+("Very weak"). Use longer templates with more placeholders for
+anything important.
 
 ## Honest limits
 

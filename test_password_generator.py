@@ -5,7 +5,9 @@ Run:  python3 -m unittest test_password_generator -v
 """
 
 import io
+import math
 import os
+import re
 import string
 import subprocess
 import sys
@@ -435,6 +437,170 @@ class TestIgnoredFlagsRejected(unittest.TestCase):
         code, out, err = self._run_cli(["--passphrase", "--quiet"])
         self.assertEqual(code, 0)
         self.assertEqual(len(out.strip().split("-")), 4)
+
+
+class TestPattern(unittest.TestCase):
+    """--pattern custom templates (v1.6.0)."""
+
+    VOWELS_LOWER = set("aeiou")
+    VOWELS_UPPER = set("AEIOU")
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_each_placeholder_draws_from_its_set(self):
+        for _ in range(200):
+            pw, _ = pg.generate_pattern("CcvVnsx*")
+            self.assertTrue(pw[0] in string.ascii_uppercase)
+            self.assertTrue(pw[1] in string.ascii_lowercase)
+            self.assertTrue(pw[2] in self.VOWELS_LOWER)
+            self.assertTrue(pw[3] in self.VOWELS_UPPER)
+            self.assertTrue(pw[4] in string.digits)
+            self.assertTrue(pw[5] in string.punctuation)
+            self.assertTrue(pw[6] in string.ascii_letters)
+            self.assertTrue(pw[7] in string.printable.strip())
+
+    def test_literals_pass_through(self):
+        pw, bits = pg.generate_pattern("ab-12_!")
+        self.assertEqual(pw, "ab-12_!")
+        self.assertEqual(bits, 0.0)
+
+    def test_shape_of_typical_template(self):
+        for _ in range(50):
+            pw, _ = pg.generate_pattern("Cvcv-nnnn")
+            self.assertRegex(pw, r"^[A-Z][aeiou][a-z][aeiou]-\d{4}$")
+
+    def test_backslash_escapes_placeholder(self):
+        for _ in range(20):
+            pw, _ = pg.generate_pattern(r"C\C-n")
+            self.assertEqual(pw[1], "C")  # literal C, not a placeholder
+            self.assertTrue(pw[0] in string.ascii_uppercase)
+            self.assertEqual(pw[2], "-")
+            self.assertTrue(pw[3] in string.digits)
+        pw, _ = pg.generate_pattern(r"a\\b")
+        self.assertEqual(pw, r"a\b")
+
+    def test_disabled_set_rejected(self):
+        with self.assertRaisesRegex(ValueError, "needs digits"):
+            pg.generate_pattern("nnn", digits=False)
+        with self.assertRaisesRegex(ValueError, "needs uppercase"):
+            pg.generate_pattern("CCC", uppercase=False)
+        with self.assertRaisesRegex(ValueError, "needs symbols"):
+            pg.generate_pattern("sss", symbols=False)
+        with self.assertRaisesRegex(ValueError, "needs lowercase"):
+            pg.generate_pattern("v", lowercase=False)
+        with self.assertRaisesRegex(ValueError, "needs letters"):
+            pg.generate_pattern("xxx", lowercase=False, uppercase=False)
+        with self.assertRaisesRegex(ValueError, "all character sets"):
+            pg.generate_pattern("*", lowercase=False, uppercase=False,
+                                digits=False, symbols=False)
+
+    def test_no_ambiguous_strips_placeholder_sets(self):
+        for _ in range(200):
+            pw, _ = pg.generate_pattern("CcVvnsx*", exclude_ambiguous=True)
+            self.assertFalse(any(c in pg.AMBIGUOUS_CHARS for c in pw))
+        # Uppercase vowels lose I and O, leaving only A, E, U.
+        seen = {pg.generate_pattern("V", exclude_ambiguous=True)[0]
+                for _ in range(100)}
+        self.assertTrue(seen <= set("AEU"))
+        self.assertEqual(seen, set("AEU"))
+
+    def test_entropy_sums_placeholder_bits(self):
+        _, bits = pg.generate_pattern("nn")
+        self.assertAlmostEqual(bits, 2 * math.log2(10), places=9)
+        _, bits = pg.generate_pattern("C")
+        self.assertAlmostEqual(bits, math.log2(26), places=9)
+        _, bits = pg.generate_pattern("x")
+        self.assertAlmostEqual(bits, math.log2(52), places=9)
+        _, bits = pg.generate_pattern("ab")
+        self.assertEqual(bits, 0.0)
+
+    def test_empty_and_too_long_rejected(self):
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            pg.generate_pattern("")
+        with self.assertRaisesRegex(ValueError, "too long"):
+            pg.generate_pattern("n" * 257)
+
+    def test_cli_pattern_and_meter(self):
+        code, out, err = self._run_cli(["--pattern", "Cvcv-nnnn"])
+        self.assertEqual(code, 0)
+        self.assertRegex(out.strip(), r"^[A-Z][aeiou][a-z][aeiou]-\d{4}$")
+        self.assertIn("pattern password", err)
+        self.assertIn("template 'Cvcv-nnnn'", err)
+        self.assertIn("(length 9)", err)
+
+    def test_cli_pattern_count(self):
+        code, out, _ = self._run_cli(
+            ["--pattern", "nn", "--count", "3", "--quiet"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertRegex(line, r"^\d\d$")
+
+    def test_cli_pattern_rejects_length(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "Cvcv", "--length", "12"])
+        self.assertEqual(code, 2)
+        self.assertIn("--length does not apply with --pattern", err)
+        self.assertEqual(out, "")
+
+    def test_cli_pattern_rejects_disabled_placeholder(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "nnn", "--no-digits"])
+        self.assertEqual(code, 2)
+        self.assertIn("needs digits", err)
+        self.assertEqual(out, "")  # no partial output
+
+    def test_cli_pattern_mutually_exclusive_with_other_modes(self):
+        for mode in (["--passphrase"], ["--pronounceable"]):
+            with self.assertRaises(SystemExit) as ctx:
+                pg.parse_args(mode + ["--pattern", "Cvcv"])
+            self.assertEqual(ctx.exception.code, 2)
+
+
+class TestPronounceableEntropyCap(unittest.TestCase):
+    """Regression (v1.6.0): the pronounceable entropy cap counted
+    digits/symbols even when no digit/symbol was inserted.
+
+    Bug: for tiny lengths the digit/symbol extras are dropped (at least
+    one syllable character is always kept), so a 1-char password is
+    just one letter — but the cap was length * log2(94) and the meter
+    claimed ~6.55 bits instead of the true max log2(52) ~5.70. Same
+    overstatement at length 2 (only the digit is inserted: cap must be
+    2 * log2(62), not 2 * log2(94)).
+    """
+
+    def test_length_1_bits_capped_at_one_letter(self):
+        for _ in range(50):
+            pw, bits = pg.generate_pronounceable(1)
+            self.assertEqual(len(pw), 1)
+            self.assertTrue(pw in string.ascii_letters)
+            self.assertLessEqual(bits, math.log2(52) + 1e-9)
+
+    def test_length_2_bits_capped_at_letters_plus_digit(self):
+        for _ in range(50):
+            pw, bits = pg.generate_pronounceable(2)
+            self.assertEqual(len(pw), 2)
+            self.assertLessEqual(bits, 2 * math.log2(62) + 1e-9)
+
+    def test_length_3_bits_capped_at_full_alphabet(self):
+        for _ in range(50):
+            pw, bits = pg.generate_pronounceable(3)
+            self.assertEqual(len(pw), 3)
+            self.assertLessEqual(bits, 3 * math.log2(94) + 1e-9)
+
+    def test_letters_only_cap_is_letters_only(self):
+        for _ in range(50):
+            _, bits = pg.generate_pronounceable(
+                5, digits=False, symbols=False)
+            self.assertLessEqual(bits, 5 * math.log2(52) + 1e-9)
 
 
 if __name__ == "__main__":
