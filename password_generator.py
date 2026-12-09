@@ -9,6 +9,7 @@ Usage:
     python password_generator.py --no-symbols --no-digits
     python password_generator.py --length 24 --no-ambiguous
     python password_generator.py --length 24 --exclude-chars '{}'
+    python password_generator.py --length 24 --no-repeat
     python password_generator.py --passphrase --words 5 --separator _
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
@@ -23,7 +24,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -101,6 +102,16 @@ def entropy_bits(pool_size: int, length: int) -> float:
     if pool_size <= 1 or length <= 0:
         return 0.0
     return length * math.log2(pool_size)
+
+
+def entropy_bits_no_repeat(pool_size: int, length: int) -> float:
+    """Entropy in bits for `length` draws *without replacement* from
+    `pool_size` characters (--no-repeat): the first draw has pool_size
+    choices, the second pool_size - 1, and so on, so the bits are the
+    sum of log2(pool_size - i). Requires length <= pool_size."""
+    if pool_size <= 1 or length <= 0:
+        return 0.0
+    return sum(math.log2(pool_size - i) for i in range(length))
 
 
 def rating(bits: float) -> str:
@@ -201,13 +212,31 @@ def build_charset(
     return "".join(groups), groups
 
 
-def generate_password(length: int, pool: str, groups: list[str]) -> str:
+def generate_password(length: int, pool: str, groups: list[str],
+                      *, no_repeat: bool = False) -> str:
     """One password of `length` chars drawn from `pool`.
 
     When the length allows it, guarantees at least one character from
     every enabled group (so --no-symbols really means "no symbols", and
     a default password always contains all four classes).
+
+    With ``no_repeat=True`` no character appears twice: draws are
+    sampled without replacement (``secrets.SystemRandom().sample``),
+    which needs ``length <= len(pool)`` — the caller checks that and
+    fails cleanly first. The groups are disjoint character sets, so
+    the one-per-group picks are already distinct from each other and
+    the remaining draws just avoid them.
     """
+    if no_repeat:
+        rng = secrets.SystemRandom()
+        if length < len(groups):
+            # Too short to cover every group: just sample uniformly.
+            return "".join(rng.sample(pool, length))
+        chars = [rng.choice(g) for g in groups]
+        rest_pool = [c for c in pool if c not in chars]
+        chars += rng.sample(rest_pool, length - len(groups))
+        rng.shuffle(chars)
+        return "".join(chars)
     if length < len(groups):
         # Too short to cover every group: just draw uniformly.
         return "".join(secrets.choice(pool) for _ in range(length))
@@ -269,8 +298,15 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     with a plain-language message instead of silently drawing from
     another set, and --no-ambiguous strips the look-alikes from the
     placeholder sets too (as does --exclude-chars, for exactly the
-    characters given). Empty patterns and patterns longer than
-    256 characters are rejected.
+    characters given). A placeholder whose set is enabled but was
+    emptied entirely by exclusion raises its own error naming the
+    exclusion, not the --no-* flag that never disabled it. The ``*``
+    pool is the union of the cleaned groups and is only needed when
+    the pattern actually uses ``*``: a pattern that never draws from
+    a group must not fail because that group was excluded (a
+    letters-only pattern with all digits excluded used to fail in
+    build_charset before a single character was drawn). Empty patterns
+    and patterns longer than 256 characters are rejected.
     """
     if not pattern:
         raise ValueError("pattern must not be empty")
@@ -282,27 +318,34 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
             chars = chars.translate(str.maketrans("", "", exclude_chars))
         return chars
 
+    # (placeholder, enabled, raw set) for every placeholder except "*".
+    specs: list[tuple[str, bool, str]] = [
+        ("C", uppercase, string.ascii_uppercase),
+        ("V", uppercase, _VOWELS_UPPER),
+        ("c", lowercase, string.ascii_lowercase),
+        ("v", lowercase, _VOWELS_LOWER),
+        ("x", lowercase or uppercase,
+         (string.ascii_lowercase if lowercase else "")
+         + (string.ascii_uppercase if uppercase else "")),
+        ("n", digits, string.digits),
+        ("s", symbols, string.punctuation),
+    ]
     pools: dict[str, str] = {}
-    if uppercase:
-        pools["C"] = clean(string.ascii_uppercase)
-        pools["V"] = clean(_VOWELS_UPPER)
-    if lowercase:
-        pools["c"] = clean(string.ascii_lowercase)
-        pools["v"] = clean(_VOWELS_LOWER)
-    if lowercase or uppercase:
-        letters = (string.ascii_lowercase if lowercase else "") \
-            + (string.ascii_uppercase if uppercase else "")
-        pools["x"] = clean(letters)
-    if digits:
-        pools["n"] = clean(string.digits)
-    if symbols:
-        pools["s"] = clean(string.punctuation)
-    pool, _groups = build_charset(
-        lowercase=lowercase, uppercase=uppercase, digits=digits,
-        symbols=symbols, exclude_ambiguous=exclude_ambiguous,
-        exclude_chars=exclude_chars)
-    if pool:
-        pools["*"] = pool
+    # Placeholders whose set is enabled but exclusion emptied it.
+    excluded_empty: set[str] = set()
+    for placeholder, enabled, raw in specs:
+        if not enabled:
+            continue
+        cleaned = clean(raw)
+        if cleaned:
+            pools[placeholder] = cleaned
+        else:
+            excluded_empty.add(placeholder)
+    # The "*" pool is the union of the cleaned letter/digit/symbol
+    # groups (V/v/x are subsets of those, so they add nothing); a
+    # group emptied by exclusion simply contributes nothing, and the
+    # pool is only an error when it is totally empty and "*" is used.
+    star_pool = "".join(pools.get(p, "") for p in ("C", "c", "n", "s"))
 
     chars: list[str] = []
     bits = 0.0
@@ -314,11 +357,24 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
             i += 2
             continue
         if ch in _PATTERN_PLACEHOLDERS:
-            choices = pools.get(ch)
-            if not choices:
-                raise ValueError(
-                    f"pattern placeholder {ch!r} needs "
-                    f"{_PATTERN_NEEDS[ch]}")
+            if ch == "*":
+                choices = star_pool
+                if not choices:
+                    raise ValueError(
+                        "pattern placeholder '*' needs characters "
+                        "(all character sets are disabled or excluded)")
+            else:
+                choices = pools.get(ch)
+                if not choices:
+                    if ch in excluded_empty:
+                        raise ValueError(
+                            f"pattern placeholder {ch!r} needs "
+                            f"{_PATTERN_NEEDS[ch]}, but every character "
+                            f"in that set was excluded (--exclude-chars / "
+                            f"--no-ambiguous removed them all)")
+                    raise ValueError(
+                        f"pattern placeholder {ch!r} needs "
+                        f"{_PATTERN_NEEDS[ch]}")
             chars.append(secrets.choice(choices))
             bits += math.log2(len(choices))
         else:
@@ -506,6 +562,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "combines with --no-ambiguous); not valid with "
                    "--passphrase or --pronounceable, whose words and "
                    "syllables contain letters by design")
+    p.add_argument("--no-repeat", action="store_true",
+                   help="no character appears twice in a random password "
+                   "(draws without replacement; some sites reject "
+                   "repeated characters); --length must not exceed the "
+                   "pool size after exclusions; not valid with "
+                   "--passphrase, --pronounceable or --pattern, whose "
+                   "words, syllables and templates repeat characters "
+                   "by design")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
@@ -582,6 +646,13 @@ def main(argv: list[str] | None = None) -> int:
                    "passphrase words and pronounceable syllables contain "
                    "letters by design, so there is nothing to exclude there")
 
+    if args.no_repeat and (args.passphrase or args.pronounceable
+                           or args.pattern is not None):
+        raise fail("--no-repeat only applies to random passwords: "
+                   "passphrase words, pronounceable syllables and pattern "
+                   "templates repeat characters by design, so there is "
+                   "nothing to de-duplicate there")
+
     if args.passphrase and args.length is not None:
         # --length sets the length of a random password; a passphrase
         # is sized by --words instead. It used to be silently ignored
@@ -642,29 +713,14 @@ def main(argv: list[str] | None = None) -> int:
     if length > 256:
         raise fail("--length must be at most 256")
 
-    try:
-        pool, groups = build_charset(
-            lowercase=not args.no_lowercase,
-            uppercase=not args.no_uppercase,
-            digits=not args.no_digits,
-            symbols=not args.no_symbols,
-            exclude_ambiguous=args.no_ambiguous,
-            exclude_chars=args.exclude_chars or "",
-        )
-    except ValueError as exc:
-        # --exclude-chars can empty a character set (excluding all ten
-        # digits from a digits-only password); that used to be
-        # impossible with --no-ambiguous alone, so the call was never
-        # wrapped — now it fails cleanly instead of a traceback.
-        raise fail(str(exc))
-    if not pool:
-        raise fail("no character sets enabled: "
-                   "you disabled lowercase, uppercase, digits and symbols")
-
     if args.pattern is not None:
         # A placeholder whose set is disabled raises ValueError; the
         # check runs before any password is printed, so a bad template
-        # fails cleanly with no partial output.
+        # fails cleanly with no partial output. The charset pool is
+        # NOT built here: generate_pattern builds its own placeholder
+        # pools, and building the random-password pool first would
+        # reject a pattern whose unused group was excluded (a
+        # letters-only pattern with all digits excluded must work).
         try:
             passwords = [generate_pattern(
                 args.pattern,
@@ -727,15 +783,51 @@ def main(argv: list[str] | None = None) -> int:
                              f"{strength_line(min_bits)}")
         return 0
 
-    bits = entropy_bits(len(pool), length)
+    # The charset pool is built here, not earlier: only the random
+    # password branch uses it. --pattern builds its own placeholder
+    # pools (a letters-only pattern with all digits excluded must
+    # work), and --pronounceable never draws from a pool.
+    try:
+        pool, groups = build_charset(
+            lowercase=not args.no_lowercase,
+            uppercase=not args.no_uppercase,
+            digits=not args.no_digits,
+            symbols=not args.no_symbols,
+            exclude_ambiguous=args.no_ambiguous,
+            exclude_chars=args.exclude_chars or "",
+        )
+    except ValueError as exc:
+        # --exclude-chars can empty a character set (excluding all ten
+        # digits from a digits-only password); that used to be
+        # impossible with --no-ambiguous alone, so the call was never
+        # wrapped — now it fails cleanly instead of a traceback.
+        raise fail(str(exc))
+    if not pool:
+        raise fail("no character sets enabled: "
+                   "you disabled lowercase, uppercase, digits and symbols")
+
+    if args.no_repeat and length > len(pool):
+        # Sampling without replacement cannot draw more characters
+        # than the pool holds (e.g. --length 20 from a digits-only
+        # pool of 10); fail cleanly instead of a ValueError from
+        # random.sample deep in the generation loop.
+        raise fail(f"--no-repeat needs --length no larger than the "
+                   f"character pool ({len(pool)} characters after "
+                   f"exclusions); got --length {length}")
+
+    bits = (entropy_bits_no_repeat(len(pool), length) if args.no_repeat
+            else entropy_bits(len(pool), length))
     for _ in range(args.count):
-        print(generate_password(length, pool, groups))
+        print(generate_password(length, pool, groups,
+                                no_repeat=args.no_repeat))
     if not args.quiet:
         notes = []
         if args.no_ambiguous:
             notes.append("ambiguous characters excluded")
         if args.exclude_chars:
             notes.append(f"excluded {args.exclude_chars!r}")
+        if args.no_repeat:
+            notes.append("no repeated characters")
         exclusion_note = f" ({'; '.join(notes)})" if notes else ""
         _print_meter(f"# password: length {length}, {len(pool)}-char pool"
                      f"{exclusion_note} — {strength_line(bits)}")

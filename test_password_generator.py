@@ -723,5 +723,144 @@ class TestLengthWithPassphraseRejected(unittest.TestCase):
         self.assertEqual(len(out.strip().split("-")), 4)
 
 
+class TestNoRepeat(unittest.TestCase):
+    """--no-repeat (v1.8.0): no character appears twice in a random password."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def _pool_groups(self):
+        return pg.build_charset(lowercase=True, uppercase=True,
+                                digits=True, symbols=True)
+
+    def test_no_repeat_passwords_have_unique_chars(self):
+        for _ in range(200):
+            pool, groups = self._pool_groups()
+            pw = pg.generate_password(32, pool, groups, no_repeat=True)
+            self.assertEqual(len(pw), 32)
+            self.assertEqual(len(set(pw)), 32)
+
+    def test_no_repeat_keeps_one_per_group(self):
+        # The one-per-group guarantee still holds with sampling.
+        for _ in range(200):
+            pool, groups = self._pool_groups()
+            pw = pg.generate_password(16, pool, groups, no_repeat=True)
+            for group in groups:
+                self.assertTrue(any(c in group for c in pw),
+                                f"no char from group in {pw!r}")
+
+    def test_no_repeat_shorter_than_group_count(self):
+        # Too short to cover every group: a pure sample, still unique.
+        for _ in range(100):
+            pool, groups = self._pool_groups()
+            pw = pg.generate_password(2, pool, groups, no_repeat=True)
+            self.assertEqual(len(pw), 2)
+            self.assertEqual(len(set(pw)), 2)
+
+    def test_no_repeat_full_pool_uses_every_char_once(self):
+        pool, groups = pg.build_charset(
+            lowercase=False, uppercase=False, digits=True, symbols=False)
+        pw = pg.generate_password(10, pool, groups, no_repeat=True)
+        self.assertEqual(sorted(pw), sorted(pool))
+
+    def test_no_repeat_entropy_is_permutation_sum(self):
+        self.assertAlmostEqual(
+            pg.entropy_bits_no_repeat(10, 3), math.log2(10 * 9 * 8),
+            places=9)
+        self.assertAlmostEqual(
+            pg.entropy_bits_no_repeat(94, 1), math.log2(94), places=9)
+        self.assertLess(pg.entropy_bits_no_repeat(94, 16),
+                        pg.entropy_bits(94, 16))
+
+    def test_cli_no_repeat(self):
+        code, out, err = self._run_cli(
+            ["--length", "24", "--no-repeat", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip()), 24)
+        self.assertEqual(len(set(out.strip())), 24)
+        code, out, err = self._run_cli(["--length", "16", "--no-repeat"])
+        self.assertEqual(code, 0)
+        self.assertIn("no repeated characters", err)
+
+    def test_cli_no_repeat_too_long_is_clean_error(self):
+        # Lowercase-only pool is 26 chars; 27 draws cannot be unique.
+        code, out, err = self._run_cli(
+            ["--no-uppercase", "--no-digits", "--no-symbols",
+             "--length", "27", "--no-repeat"])
+        self.assertEqual(code, 2)
+        self.assertIn("--no-repeat needs --length no larger than the "
+                      "character pool (26 characters", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_no_repeat_rejected_with_other_modes(self):
+        for mode in (["--passphrase"], ["--pronounceable"],
+                     ["--pattern", "Cvcv"]):
+            code, out, err = self._run_cli(mode + ["--no-repeat"])
+            self.assertEqual(code, 2)
+            self.assertIn("--no-repeat only applies to random passwords",
+                          err)
+            self.assertEqual(out, "")
+
+
+class TestPatternExcludedGroup(unittest.TestCase):
+    """generate_pattern with an excluded group (v1.8.0 fix): a pattern
+    that never draws from a group must not fail because that group was
+    excluded, and a placeholder whose set was emptied by exclusion
+    must say so instead of blaming the --no-* flag."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_pattern_ignores_excluded_unused_group(self):
+        # Letters-only pattern with all digits excluded: used to fail
+        # in build_charset before a single character was drawn.
+        for _ in range(50):
+            pw, _ = pg.generate_pattern("Cccc",
+                                        exclude_chars="0123456789")
+            self.assertEqual(len(pw), 4)
+            self.assertTrue(pw[0].isupper() and pw[1:].islower())
+        code, out, err = self._run_cli(
+            ["--pattern", "Cccc", "--exclude-chars", "0123456789",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip()), 4)
+
+    def test_star_pool_ignores_excluded_group(self):
+        # "*" draws from the surviving groups only.
+        for _ in range(100):
+            pw, _ = pg.generate_pattern("****",
+                                        exclude_chars="0123456789")
+            self.assertEqual(len(pw), 4)
+            self.assertFalse(set(pw) & set("0123456789"))
+
+    def test_pattern_placeholder_emptied_by_exclusion_names_it(self):
+        with self.assertRaisesRegex(
+                ValueError, "every character in that set was excluded"):
+            pg.generate_pattern("nnnn", exclude_chars="0123456789")
+        code, out, err = self._run_cli(
+            ["--pattern", "nnnn", "--exclude-chars", "0123456789"])
+        self.assertEqual(code, 2)
+        self.assertIn("every character in that set was excluded", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_pattern_disabled_placeholder_message_unchanged(self):
+        with self.assertRaisesRegex(ValueError, "needs digits"):
+            pg.generate_pattern("nnnn", digits=False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,15 @@ standard library only, fully offline.
   passwords and `--pattern` placeholder sets; it combines with
   `--no-ambiguous`, and likewise does not apply to `--passphrase` or
   `--pronounceable`.
+- `--no-repeat` draws every character at most once (sampling without
+  replacement) — for sites that reject repeated characters. `--length`
+  must not exceed the pool size after exclusions (a digits-only pool
+  holds 10 characters, so `--length 11 --no-repeat` is an error); it
+  does not apply to `--passphrase`, `--pronounceable` or `--pattern`,
+  whose words, syllables and templates repeat characters by design.
+  The meter reports the sampling entropy
+  (`log2(pool) + log2(pool-1) + …`), which is slightly lower than the
+  with-replacement figure.
 - When the length allows it, every generated password contains at least
   one character from each enabled character class.
 
@@ -62,6 +71,9 @@ python3 password_generator.py --length 24 --no-ambiguous
 
 # Exclude exactly the characters a site forbids (here: braces)
 python3 password_generator.py --length 24 --exclude-chars '{}'
+
+# No character twice (some sites reject repeated characters)
+python3 password_generator.py --length 24 --no-repeat
 
 # Digits only, 8 characters (e.g. a PIN — see Honest limits)
 python3 password_generator.py --no-lowercase --no-uppercase --no-symbols --length 8
@@ -110,6 +122,7 @@ meter reports the weakest of the batch.
 | `--no-symbols` | off | Exclude symbols/punctuation |
 | `--no-ambiguous` | off | Exclude look-alike characters (`l`, `I`, `1`, `O`, `0`, `\|`) from random passwords; not valid with `--passphrase`/`--pronounceable` |
 | `--exclude-chars CHARS` | — | Exclude exactly these characters from random passwords and `--pattern` placeholder sets; combines with `--no-ambiguous`; not valid with `--passphrase`/`--pronounceable` |
+| `--no-repeat` | off | No character appears twice in a random password (draws without replacement); `--length` must not exceed the pool size; not valid with `--passphrase`/`--pronounceable`/`--pattern` |
 | `--passphrase` | off | Generate a word passphrase instead |
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--pattern TEMPLATE` | — | Generate a password from a custom template (see Custom patterns); mutually exclusive with `--passphrase`/`--pronounceable`, and `--length` does not apply with it |
