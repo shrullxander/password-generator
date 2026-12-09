@@ -8,6 +8,7 @@ Usage:
     python password_generator.py --length 24 --count 5
     python password_generator.py --no-symbols --no-digits
     python password_generator.py --length 24 --no-ambiguous
+    python password_generator.py --length 24 --exclude-chars '{}'
     python password_generator.py --passphrase --words 5 --separator _
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
@@ -22,7 +23,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -160,6 +161,7 @@ def build_charset(
     digits: bool,
     symbols: bool,
     exclude_ambiguous: bool = False,
+    exclude_chars: str = "",
 ) -> tuple[str, list[str]]:
     """Return (pool, required_groups). Each required group contributes
     at least one character to the password when length allows.
@@ -167,8 +169,13 @@ def build_charset(
     With ``exclude_ambiguous=True`` the look-alike characters
     ``l I 1 O 0 |`` are removed from every group, so a generated
     password can never contain a character that is easily confused
-    with another. No group becomes empty from this: lowercase keeps
-    25 letters, uppercase 24, digits 8, symbols 31.
+    with another. ``exclude_chars`` removes exactly those characters
+    instead (e.g. a site that forbids ``{}``); both removals combine.
+    No group becomes empty from --no-ambiguous alone: lowercase keeps
+    25 letters, uppercase 24, digits 8, symbols 31. But --exclude-chars
+    can empty a group (excluding all ten digits from a digits-only
+    password), which raises ValueError instead of generating from an
+    empty pool.
     """
     groups: list[str] = []
     if lowercase:
@@ -182,12 +189,15 @@ def build_charset(
     if exclude_ambiguous:
         groups = [g.translate(str.maketrans("", "", AMBIGUOUS_CHARS))
                   for g in groups]
-        for group in groups:
-            if not group:
-                raise ValueError(
-                    "excluding ambiguous characters leaves a character "
-                    "set empty; enable another character set"
-                )
+    if exclude_chars:
+        groups = [g.translate(str.maketrans("", "", exclude_chars))
+                  for g in groups]
+    for group in groups:
+        if not group:
+            raise ValueError(
+                "excluding characters leaves a character set empty; "
+                "enable another character set or exclude fewer characters"
+            )
     return "".join(groups), groups
 
 
@@ -243,7 +253,8 @@ _PATTERN_NEEDS = {
 def generate_pattern(pattern: str, *, lowercase: bool = True,
                      uppercase: bool = True, digits: bool = True,
                      symbols: bool = True,
-                     exclude_ambiguous: bool = False) -> tuple[str, float]:
+                     exclude_ambiguous: bool = False,
+                     exclude_chars: str = "") -> tuple[str, float]:
     """A password from a custom template plus its entropy in bits.
 
     Placeholders: ``C`` uppercase letter, ``c`` lowercase letter,
@@ -257,7 +268,8 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     A placeholder whose character set is disabled raises ValueError
     with a plain-language message instead of silently drawing from
     another set, and --no-ambiguous strips the look-alikes from the
-    placeholder sets too. Empty patterns and patterns longer than
+    placeholder sets too (as does --exclude-chars, for exactly the
+    characters given). Empty patterns and patterns longer than
     256 characters are rejected.
     """
     if not pattern:
@@ -266,6 +278,8 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     def clean(chars: str) -> str:
         if exclude_ambiguous:
             chars = chars.translate(str.maketrans("", "", AMBIGUOUS_CHARS))
+        if exclude_chars:
+            chars = chars.translate(str.maketrans("", "", exclude_chars))
         return chars
 
     pools: dict[str, str] = {}
@@ -285,7 +299,8 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
         pools["s"] = clean(string.punctuation)
     pool, _groups = build_charset(
         lowercase=lowercase, uppercase=uppercase, digits=digits,
-        symbols=symbols, exclude_ambiguous=exclude_ambiguous)
+        symbols=symbols, exclude_ambiguous=exclude_ambiguous,
+        exclude_chars=exclude_chars)
     if pool:
         pools["*"] = pool
 
@@ -484,6 +499,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "from random passwords and --pattern output; not valid "
                    "with --passphrase or --pronounceable, whose words and "
                    "syllables contain those letters by design")
+    p.add_argument("--exclude-chars", metavar="CHARS", default=None,
+                   help="exclude exactly these characters from random "
+                   "passwords and --pattern placeholder sets (e.g. "
+                   "--exclude-chars '{}' for a site that forbids braces; "
+                   "combines with --no-ambiguous); not valid with "
+                   "--passphrase or --pronounceable, whose words and "
+                   "syllables contain letters by design")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
@@ -554,6 +576,25 @@ def main(argv: list[str] | None = None) -> int:
                    "look-alike letters (l, o, i, ...) by design, so there "
                    "is nothing to exclude there")
 
+    if args.exclude_chars is not None and (args.passphrase
+                                           or args.pronounceable):
+        raise fail("--exclude-chars only applies to random passwords: "
+                   "passphrase words and pronounceable syllables contain "
+                   "letters by design, so there is nothing to exclude there")
+
+    if args.passphrase and args.length is not None:
+        # --length sets the length of a random password; a passphrase
+        # is sized by --words instead. It used to be silently ignored
+        # here (the passphrase branch returns before --length is ever
+        # validated), so `--passphrase --length 24` printed a 4-word
+        # passphrase and the user never learned the flag did nothing —
+        # the same silent-ignore this tool already rejects for
+        # --words/--separator outside --passphrase and for --length
+        # with --pattern. Reject it instead.
+        raise fail("--length does not apply with --passphrase: passphrases "
+                   "are sized by --words, so use --words to change the "
+                   "length")
+
     if args.passphrase:
         words = args.words if args.words is not None else 4
         separator = args.separator if args.separator is not None else "-"
@@ -582,7 +623,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # --length is only meaningful for password modes. It used to be
     # validated before the mode branch, so `--passphrase --length 0`
-    # failed even though passphrases never use --length.
+    # failed even though passphrases never use --length; now an explicit
+    # --length with --passphrase is rejected above (it was silently
+    # ignored, which hid the mistake), and only password modes reach
+    # this validation.
     #
     # --pattern sets its own length from the template, so an explicit
     # --length with it is rejected rather than silently ignored (the
@@ -598,13 +642,21 @@ def main(argv: list[str] | None = None) -> int:
     if length > 256:
         raise fail("--length must be at most 256")
 
-    pool, groups = build_charset(
-        lowercase=not args.no_lowercase,
-        uppercase=not args.no_uppercase,
-        digits=not args.no_digits,
-        symbols=not args.no_symbols,
-        exclude_ambiguous=args.no_ambiguous,
-    )
+    try:
+        pool, groups = build_charset(
+            lowercase=not args.no_lowercase,
+            uppercase=not args.no_uppercase,
+            digits=not args.no_digits,
+            symbols=not args.no_symbols,
+            exclude_ambiguous=args.no_ambiguous,
+            exclude_chars=args.exclude_chars or "",
+        )
+    except ValueError as exc:
+        # --exclude-chars can empty a character set (excluding all ten
+        # digits from a digits-only password); that used to be
+        # impossible with --no-ambiguous alone, so the call was never
+        # wrapped — now it fails cleanly instead of a traceback.
+        raise fail(str(exc))
     if not pool:
         raise fail("no character sets enabled: "
                    "you disabled lowercase, uppercase, digits and symbols")
@@ -621,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
                 digits=not args.no_digits,
                 symbols=not args.no_symbols,
                 exclude_ambiguous=args.no_ambiguous,
+                exclude_chars=args.exclude_chars or "",
             ) for _ in range(args.count)]
         except ValueError as exc:
             raise fail(str(exc))
@@ -678,10 +731,14 @@ def main(argv: list[str] | None = None) -> int:
     for _ in range(args.count):
         print(generate_password(length, pool, groups))
     if not args.quiet:
-        ambiguous_note = (" (ambiguous characters excluded)"
-                          if args.no_ambiguous else "")
+        notes = []
+        if args.no_ambiguous:
+            notes.append("ambiguous characters excluded")
+        if args.exclude_chars:
+            notes.append(f"excluded {args.exclude_chars!r}")
+        exclusion_note = f" ({'; '.join(notes)})" if notes else ""
         _print_meter(f"# password: length {length}, {len(pool)}-char pool"
-                     f"{ambiguous_note} — {strength_line(bits)}")
+                     f"{exclusion_note} — {strength_line(bits)}")
     return 0
 
 

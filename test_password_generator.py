@@ -317,13 +317,20 @@ class TestRegression(unittest.TestCase):
             self.assertTrue(any(c in string.digits for c in pw))
             self.assertTrue(any(c in string.punctuation for c in pw))
 
-    def test_passphrase_ignores_length(self):
-        # --passphrase --length 0 used to fail; passphrases never use it.
+    def test_passphrase_rejects_length(self):
+        # --passphrase --length 0 used to be silently ignored (the
+        # passphrase branch returned before --length was validated);
+        # since v1.7.0 it is rejected like --length with --pattern.
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = pg.main(["--passphrase", "--length", "0", "--quiet"])
-        self.assertEqual(code, 0)
-        self.assertEqual(len(out.getvalue().strip().split("-")), 4)
+            try:
+                code = pg.main(["--passphrase", "--length", "0", "--quiet"])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2)
+        self.assertIn("--length does not apply with --passphrase",
+                      err.getvalue())
+        self.assertEqual(out.getvalue(), "")
 
     def test_empty_pool_rejected(self):
         out, err = io.StringIO(), io.StringIO()
@@ -601,6 +608,119 @@ class TestPronounceableEntropyCap(unittest.TestCase):
             _, bits = pg.generate_pronounceable(
                 5, digits=False, symbols=False)
             self.assertLessEqual(bits, 5 * math.log2(52) + 1e-9)
+
+
+class TestExcludeChars(unittest.TestCase):
+    """--exclude-chars (v1.7.0): exclude exactly the given characters
+    from random passwords and --pattern placeholder sets."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_charset_excludes_given_chars(self):
+        pool, _ = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True,
+            exclude_chars="{}[]()")
+        self.assertFalse(set(pool) & set("{}[]()"))
+        self.assertEqual(len(pool), 94 - 6)
+
+    def test_charset_combines_with_no_ambiguous(self):
+        pool, _ = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True,
+            exclude_ambiguous=True, exclude_chars="{}")
+        self.assertFalse(set(pool) & set(pg.AMBIGUOUS_CHARS + "{}"))
+
+    def test_charset_empty_group_raises(self):
+        with self.assertRaisesRegex(ValueError, "leaves a character set empty"):
+            pg.build_charset(lowercase=False, uppercase=False,
+                             digits=True, symbols=False,
+                             exclude_chars="0123456789")
+
+    def test_generated_passwords_have_no_excluded_chars(self):
+        for _ in range(200):
+            pool, groups = pg.build_charset(
+                lowercase=True, uppercase=True, digits=True, symbols=True,
+                exclude_chars="aZ9!")
+            pw = pg.generate_password(24, pool, groups)
+            self.assertFalse(set(pw) & set("aZ9!"))
+
+    def test_pattern_placeholders_exclude_chars(self):
+        for _ in range(200):
+            pw, _ = pg.generate_pattern("CcVvnsx*", exclude_chars="aA1!")
+            self.assertFalse(set(pw) & set("aA1!"))
+        _, bits = pg.generate_pattern("nn", exclude_chars="01234567")
+        self.assertAlmostEqual(bits, 2 * math.log2(2), places=9)
+
+    def test_cli_exclude_chars(self):
+        code, out, err = self._run_cli(
+            ["--length", "32", "--exclude-chars", "xyz", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertFalse(set(out.strip()) & set("xyz"))
+        code, out, err = self._run_cli(
+            ["--length", "16", "--exclude-chars", "{}"])
+        self.assertEqual(code, 0)
+        self.assertIn("excluded '{}'", err)
+
+    def test_cli_exclude_chars_empty_set_is_clean_error(self):
+        code, out, err = self._run_cli(
+            ["--no-lowercase", "--no-uppercase", "--no-symbols",
+             "--exclude-chars", "0123456789"])
+        self.assertEqual(code, 2)
+        self.assertIn("leaves a character set empty", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_exclude_chars_rejected_with_passphrase_and_pronounceable(self):
+        for mode in (["--passphrase"], ["--pronounceable"]):
+            code, out, err = self._run_cli(
+                mode + ["--exclude-chars", "x"])
+            self.assertEqual(code, 2)
+            self.assertIn("--exclude-chars only applies to random passwords",
+                          err)
+            self.assertEqual(out, "")
+
+    def test_cli_pattern_with_exclude_chars(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "nnnn", "--exclude-chars", "012345678",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        # Only "9" survives in the digit set, so all four draws are 9.
+        self.assertEqual(out.strip(), "9999")
+
+
+class TestLengthWithPassphraseRejected(unittest.TestCase):
+    """--length with --passphrase used to be silently ignored: the
+    passphrase branch returned before --length was ever validated, so
+    `--passphrase --length 24` printed a 4-word passphrase and the user
+    never learned the flag did nothing (v1.7.0 fix)."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_length_rejected_with_passphrase(self):
+        for length in ("0", "16", "24", "257"):
+            code, out, err = self._run_cli(
+                ["--passphrase", "--length", length])
+            self.assertEqual(code, 2, msg=length)
+            self.assertIn("--length does not apply with --passphrase", err)
+            self.assertEqual(out, "")
+
+    def test_passphrase_without_length_still_works(self):
+        code, out, err = self._run_cli(["--passphrase", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().split("-")), 4)
 
 
 if __name__ == "__main__":
