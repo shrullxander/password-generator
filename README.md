@@ -37,6 +37,10 @@ standard library only, fully offline.
   The meter reports the sampling entropy
   (`log2(pool) + log2(pool-1) + …`), which is slightly lower than the
   with-replacement figure.
+- `--save FILE` appends each generated password/passphrase to a file,
+  one per line (new in v1.9.0) — the file is created with mode 0600 if
+  it does not exist, an existing file is appended to, and a short
+  confirmation goes to stderr so stdout stays machine-parseable.
 - When the length allows it, every generated password contains at least
   one character from each enabled character class.
 
@@ -99,6 +103,14 @@ python3 password_generator.py --pattern "ss-nn" --count 3
 
 # Passphrases only, no strength meter on stderr
 python3 password_generator.py --passphrase --words 6 --quiet
+
+# Append the password to a file (created with mode 0600 if new),
+# one per line; the confirmation goes to stderr
+python3 password_generator.py --length 24 --save passwords.txt
+
+# Save three passwords at once, or a passphrase, the same way
+python3 password_generator.py --length 24 --count 3 --save passwords.txt
+python3 password_generator.py --passphrase --words 6 --save passwords.txt
 ```
 
 Passwords are printed to **stdout** (one per line, so output pipes
@@ -129,8 +141,29 @@ meter reports the weakest of the batch.
 | `--words N` | 4 | Words per passphrase (1–32) |
 | `--separator S` | `-` | Word separator for passphrases |
 | `--wordlist FILE` | — | Custom wordlist file for passphrases (requires `--passphrase`) |
+| `--save FILE` | — | Append each generated password/passphrase to FILE, one per line (created with mode 0600 if new; an existing file is appended to, never truncated); a directory is an error; the confirmation (`Saved N password(s) to FILE`) goes to stderr |
 | `--quiet` | off | Suppress the strength meter |
 | `--version` | — | Print version and exit |
+
+## Saving generated passwords (`--save`)
+
+`--save FILE` appends every generated password or passphrase to a
+file, one per line, in the same order they are printed — so it composes
+with `--count`, `--passphrase`, `--pronounceable` and `--pattern`. A
+new file is created with mode 0600 (owner read/write only, never
+world-readable); an existing file keeps its own permissions and is
+appended to, never truncated. After saving, a short confirmation such
+as `Saved 3 password(s) to passwords.txt` is printed to stderr, so
+stdout stays one password per line for piping. The confirmation is
+printed even with `--quiet` — `--quiet` suppresses the strength meter,
+not the record that passwords were written to a file. Pointing
+`--save` at a directory (or at an unwritable path) is a clean error
+with exit code 2, before anything is generated.
+
+This tool still does not store, sync, or check anything by itself:
+`--save` only writes where you tell it to. Keep the file somewhere
+safe (ideally encrypted), and prefer a password manager for anything
+important.
 
 ## Strength meter
 
@@ -248,6 +281,12 @@ sets too, and `--count N` prints N passwords from the same template.
 `--length` does not apply — the template sets the length — and
 `--pattern` cannot be combined with `--passphrase` or
 `--pronounceable`.
+
+Fixed in v1.9.0: a pattern containing a line break (`\n` or `\r`) is
+rejected with exit code 2 — a password is printed (and `--save`'d)
+one per line, so a literal line break would split one password
+across two lines and a reader would see a phantom extra password.
+The same rule applies to `--separator` for passphrases.
 
 Entropy is the sum of `log2` of each placeholder's set size; literal
 characters add nothing, so a template of mostly literals is weak by

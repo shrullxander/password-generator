@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import secrets
 import string
 import sys
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -160,6 +161,50 @@ def _print_meter(text: str) -> None:
     """
     sys.stdout.flush()
     print(text, file=sys.stderr)
+
+
+def save_passwords(passwords: list[str], path: str) -> None:
+    """Append `passwords` to `path`, one per line.
+
+    The file is created with mode 0600 when it does not exist yet —
+    passwords are sensitive, so the file must never be created
+    world-readable (the 0600 mode is passed to ``os.open`` directly,
+    so no umask can widen it). An existing file keeps its own mode
+    and is appended to, never truncated.
+
+    Raises ValueError with a plain-language message when the path is
+    a directory or the file cannot be opened or written.
+    """
+    if os.path.isdir(path):
+        raise ValueError(f"--save path is a directory, not a file: {path}")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot open --save file {path}: {exc.strerror or exc}")
+    try:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            for pw in passwords:
+                f.write(pw + "\n")
+    except OSError as exc:
+        raise ValueError(
+            f"cannot write --save file {path}: {exc.strerror or exc}")
+
+
+def _save(passwords: list[str], path: str) -> None:
+    """Append `passwords` to `path` (see save_passwords) and confirm
+    on stderr — or exit 2 with a clean error when saving fails.
+
+    The note goes to stderr, never stdout, so stdout stays
+    machine-parseable (one password per line). It is printed even
+    with --quiet: --quiet suppresses the strength meter, not the
+    confirmation that passwords were written to a file.
+    """
+    try:
+        save_passwords(passwords, path)
+    except ValueError as exc:
+        raise fail(str(exc))
+    print(f"Saved {len(passwords)} password(s) to {path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +355,14 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     """
     if not pattern:
         raise ValueError("pattern must not be empty")
+    if "\n" in pattern or "\r" in pattern:
+        # A password is printed (and --save'd) one per line: a literal
+        # line break in the template would split one password across
+        # two lines, so a downstream reader would see a phantom extra
+        # password (and a corrupt --save file). Reject it instead.
+        raise ValueError(
+            "pattern must not contain line breaks (\\n or \\r): "
+            "passwords are printed one per line")
 
     def clean(chars: str) -> str:
         if exclude_ambiguous:
@@ -592,6 +645,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="custom wordlist file for passphrases (one word per "
                    "line; blank lines and #-comments ignored). "
                    "Requires --passphrase.")
+    p.add_argument("--save", metavar="FILE", default=None,
+                   help="append each generated password/passphrase to FILE, "
+                   "one per line (created with mode 0600 if it does not "
+                   "exist; an existing file is appended to, never "
+                   "truncated); composes with --count, --passphrase, "
+                   "--pronounceable and --pattern")
     p.add_argument("--quiet", action="store_true",
                    help="print only the password(s), no strength meter")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -615,6 +674,11 @@ def main(argv: list[str] | None = None) -> int:
         raise fail("--count must be at least 1")
     if args.count > 100:
         raise fail("--count must be at most 100")
+
+    if args.save is not None and os.path.isdir(args.save):
+        # Fail before anything is generated or printed, so a bad
+        # --save target never produces partial output.
+        raise fail(f"--save path is a directory, not a file: {args.save}")
 
     if args.wordlist is not None and not args.passphrase:
         raise fail("--wordlist requires --passphrase: custom wordlists "
@@ -669,6 +733,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.passphrase:
         words = args.words if args.words is not None else 4
         separator = args.separator if args.separator is not None else "-"
+        if "\n" in separator or "\r" in separator:
+            # A passphrase is printed (and --save'd) one per line: a
+            # line break in the separator would split one passphrase
+            # across several lines, so a reader would see phantom
+            # extra passphrases. Reject it instead.
+            raise fail("--separator must not contain line breaks (\\n or "
+                       "\\r): passphrases are printed one per line")
         if words < 1:
             raise fail("--words must be at least 1")
         if words > 32:
@@ -684,8 +755,12 @@ def main(argv: list[str] | None = None) -> int:
             wordlist = WORDLIST
             list_desc = f"built-in {len(WORDLIST)}-word list"
         bits = entropy_bits(len(wordlist), words)
-        for _ in range(args.count):
-            print(generate_passphrase(words, separator, wordlist))
+        passwords = [generate_passphrase(words, separator, wordlist)
+                     for _ in range(args.count)]
+        for password in passwords:
+            print(password)
+        if args.save is not None:
+            _save(passwords, args.save)
         if not args.quiet:
             _print_meter(f"# passphrase: {words} "
                          f"{_plural(words, 'word')} from the {list_desc} "
@@ -736,8 +811,11 @@ def main(argv: list[str] | None = None) -> int:
         # Every draw from one template has the same entropy (same
         # placeholder sets), so one figure covers the whole batch.
         password, bits = passwords[0]
-        for password, _ in passwords:
+        saved = [password for password, _ in passwords]
+        for password in saved:
             print(password)
+        if args.save is not None:
+            _save(saved, args.save)
         if not args.quiet:
             if args.count == 1:
                 _print_meter(f"# pattern password: template "
@@ -762,6 +840,7 @@ def main(argv: list[str] | None = None) -> int:
         # this fix the loop overwrote `bits` each iteration and the meter
         # printed only the last password's entropy.)
         min_bits: float | None = None
+        passwords: list[str] = []
         for _ in range(args.count):
             password, pw_bits = generate_pronounceable(
                 length,
@@ -770,8 +849,11 @@ def main(argv: list[str] | None = None) -> int:
                 digits=not args.no_digits,
                 symbols=not args.no_symbols,
             )
+            passwords.append(password)
             print(password)
             min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
+        if args.save is not None:
+            _save(passwords, args.save)
         if not args.quiet:
             assert min_bits is not None  # count >= 1, loop always runs
             if args.count == 1:
@@ -817,9 +899,13 @@ def main(argv: list[str] | None = None) -> int:
 
     bits = (entropy_bits_no_repeat(len(pool), length) if args.no_repeat
             else entropy_bits(len(pool), length))
-    for _ in range(args.count):
-        print(generate_password(length, pool, groups,
-                                no_repeat=args.no_repeat))
+    passwords = [generate_password(length, pool, groups,
+                                   no_repeat=args.no_repeat)
+                 for _ in range(args.count)]
+    for password in passwords:
+        print(password)
+    if args.save is not None:
+        _save(passwords, args.save)
     if not args.quiet:
         notes = []
         if args.no_ambiguous:

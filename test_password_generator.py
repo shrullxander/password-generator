@@ -8,6 +8,7 @@ import io
 import math
 import os
 import re
+import stat
 import string
 import subprocess
 import sys
@@ -860,6 +861,201 @@ class TestPatternExcludedGroup(unittest.TestCase):
     def test_pattern_disabled_placeholder_message_unchanged(self):
         with self.assertRaisesRegex(ValueError, "needs digits"):
             pg.generate_pattern("nnnn", digits=False)
+
+
+class TestSave(unittest.TestCase):
+    """--save FILE (v1.9.0): append each generated password to a file,
+    one per line; a new file is created with mode 0600."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def _tmp_path(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        os.unlink(path)  # must not exist yet, so --save creates it
+        return path
+
+    def _read_lines(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_save_creates_file_mode_0600(self):
+        path = self._tmp_path()
+        try:
+            code, out, err = self._run_cli(
+                ["--length", "16", "--save", path, "--quiet"])
+            self.assertEqual(code, 0)
+            self.assertEqual(self._read_lines(path), [out.strip()])
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_save_note_on_stderr_not_stdout(self):
+        path = self._tmp_path()
+        try:
+            code, out, err = self._run_cli(
+                ["--length", "16", "--count", "3", "--save", path])
+            self.assertEqual(code, 0)
+            self.assertEqual(len(out.splitlines()), 3)
+            self.assertIn(f"Saved 3 password(s) to {path}", err)
+            self.assertNotIn("Saved", out)
+            self.assertIn("bits of entropy", err)  # meter still printed
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_save_note_printed_with_quiet(self):
+        # --quiet suppresses the meter, not the save confirmation.
+        path = self._tmp_path()
+        try:
+            code, out, err = self._run_cli(
+                ["--length", "16", "--save", path, "--quiet"])
+            self.assertEqual(code, 0)
+            self.assertIn(f"Saved 1 password(s) to {path}", err)
+            self.assertNotIn("bits of entropy", err)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_save_appends_and_preserves_existing_content(self):
+        path = self._tmp_path()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("old-password-1\nold-password-2\n")
+            os.chmod(path, 0o644)
+            code, out, err = self._run_cli(
+                ["--length", "12", "--count", "2", "--save", path,
+                 "--quiet"])
+            self.assertEqual(code, 0)
+            lines = self._read_lines(path)
+            self.assertEqual(lines[:2], ["old-password-1", "old-password-2"])
+            self.assertEqual(lines[2:], out.splitlines())
+            self.assertEqual(len(lines), 4)
+            # An existing file keeps its own mode (only new files get 0600).
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_save_composes_with_count_passphrase_pronounceable_pattern(self):
+        cases = [
+            ["--length", "12", "--count", "3"],
+            ["--passphrase", "--words", "3", "--count", "2"],
+            ["--pronounceable", "--length", "16", "--count", "2",
+             "--no-symbols", "--no-digits"],
+            ["--pattern", "Cvcv-nnnn", "--count", "2"],
+        ]
+        for extra in cases:
+            path = self._tmp_path()
+            try:
+                code, out, err = self._run_cli(
+                    extra + ["--save", path, "--quiet"])
+                self.assertEqual(code, 0, msg=extra)
+                self.assertEqual(self._read_lines(path),
+                                 out.splitlines(), msg=extra)
+                self.assertIn("Saved", err, msg=extra)
+            finally:
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    def test_save_to_directory_is_clean_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, out, err = self._run_cli(
+                ["--length", "16", "--save", d, "--quiet"])
+            self.assertEqual(code, 2)
+            self.assertIn("directory", err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(out, "")  # nothing generated or printed
+            # No file was created inside the directory.
+            self.assertEqual(os.listdir(d), [])
+
+    def test_save_missing_parent_is_clean_error(self):
+        bad = os.path.join(tempfile.gettempdir(),
+                           "no-such-dir-xyz", "pw.txt")
+        code, out, err = self._run_cli(
+            ["--length", "16", "--save", bad, "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_save_passwords_helper_rejects_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(ValueError, "directory"):
+                pg.save_passwords(["secret"], d)
+
+
+class TestLineBreaksRejected(unittest.TestCase):
+    """Regression (v1.9.0): line breaks in user-supplied literal text
+    broke the one-password-per-line contract — a pattern literal
+    newline printed one password as two lines, and a newline
+    separator split one passphrase across several lines, so a reader
+    (or --save) saw phantom extra passwords."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_pattern_with_newline_rejected(self):
+        with self.assertRaisesRegex(ValueError, "line breaks"):
+            pg.generate_pattern("nn\nnn")
+        code, out, err = self._run_cli(
+            ["--pattern", "nn\nnn", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("line breaks", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_pattern_with_carriage_return_rejected(self):
+        with self.assertRaisesRegex(ValueError, "line breaks"):
+            pg.generate_pattern("nn\rnn")
+        code, out, err = self._run_cli(
+            ["--pattern", "nn\rnn", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("line breaks", err)
+        self.assertEqual(out, "")
+
+    def test_separator_with_newline_rejected(self):
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "3", "--separator", "a\nb",
+             "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--separator must not contain line breaks", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_separator_with_carriage_return_rejected(self):
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "3", "--separator", "a\rb",
+             "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--separator must not contain line breaks", err)
+        self.assertEqual(out, "")
+
+    def test_pattern_without_line_breaks_still_works(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "Cvcv-nnnn", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_separator_without_line_breaks_still_works(self):
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "3", "--separator", "_", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertEqual(len(out.strip().split("_")), 3)
 
 
 if __name__ == "__main__":
