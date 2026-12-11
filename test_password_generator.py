@@ -1058,5 +1058,229 @@ class TestLineBreaksRejected(unittest.TestCase):
         self.assertEqual(len(out.strip().split("_")), 3)
 
 
+class TestExcludePattern(unittest.TestCase):
+    """--exclude-pattern REGEX (v1.10.0): reject generated passwords
+    the regex matches and regenerate, up to --max-tries attempts."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_compile_none_returns_none(self):
+        self.assertIsNone(pg.compile_exclude_pattern(None))
+
+    def test_compile_valid_regex_searches_anywhere(self):
+        pat = pg.compile_exclude_pattern(r"admin|\d{4}")
+        self.assertTrue(pat.search("xxadminxx"))
+        self.assertTrue(pat.search("a1234b"))
+        self.assertFalse(pat.search("clean"))
+
+    def test_compile_invalid_regex_raises(self):
+        with self.assertRaisesRegex(ValueError,
+                                    "not a valid regular expression"):
+            pg.compile_exclude_pattern("[")
+
+    def test_generate_excluding_returns_first_non_match(self):
+        draws = iter(["bad1", "bad2", "good"])
+        got = pg.generate_excluding(lambda: next(draws),
+                                    re.compile("bad"), 10)
+        self.assertEqual(got, "good")
+
+    def test_generate_excluding_no_pattern_is_single_draw(self):
+        calls = []
+        got = pg.generate_excluding(
+            lambda: calls.append(1) or "x", None, 5)
+        self.assertEqual(got, "x")
+        self.assertEqual(len(calls), 1)
+
+    def test_generate_excluding_uses_text_of_for_tuples(self):
+        draws = iter([("bad", 1.0), ("good", 2.0)])
+        got = pg.generate_excluding(
+            lambda: next(draws), re.compile("bad"), 10,
+            text_of=lambda pair: pair[0])
+        self.assertEqual(got, ("good", 2.0))
+
+    def test_generate_excluding_exhaustion_raises(self):
+        with self.assertRaisesRegex(ValueError, "after 3 tries"):
+            pg.generate_excluding(lambda: "always-bad",
+                                  re.compile("bad"), 3)
+
+    def test_cli_random_passwords_avoid_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--length", "16", "--count", "20", "--exclude-pattern", "0",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 20)
+        for line in lines:
+            self.assertNotIn("0", line)
+
+    def test_cli_pattern_avoids_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--pattern", "nnnn", "--exclude-pattern", "0",
+             "--count", "10", "--quiet"])
+        self.assertEqual(code, 0)
+        for line in out.splitlines():
+            self.assertRegex(line, r"^[1-9]{4}$")
+
+    def test_cli_passphrase_avoids_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--passphrase", "--words", "4", "--count", "5",
+             "--exclude-pattern", "a", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 5)
+        for line in out.splitlines():
+            self.assertNotIn("a", line)
+
+    def test_cli_pronounceable_avoids_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--pronounceable", "--length", "16", "--count", "5",
+             "--no-digits", "--no-symbols", "--exclude-pattern", "a",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 5)
+        for line in out.splitlines():
+            self.assertNotIn("a", line)
+
+    def test_cli_meter_notes_excluded_pattern(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--exclude-pattern", "admin"])
+        self.assertEqual(code, 0)
+        self.assertIn("excluded pattern 'admin'", err)
+
+    def test_cli_invalid_regex_is_clean_error(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--exclude-pattern", "["])
+        self.assertEqual(code, 2)
+        self.assertIn("not a valid regular expression", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_max_tries_without_pattern_rejected(self):
+        code, out, err = self._run_cli(["--max-tries", "5", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--max-tries only applies with --exclude-pattern",
+                      err)
+        self.assertEqual(out, "")
+
+    def test_cli_max_tries_bounds(self):
+        for bad in ("0", "10001"):
+            code, out, err = self._run_cli(
+                ["--length", "16", "--exclude-pattern", "x",
+                 "--max-tries", bad])
+            self.assertEqual(code, 2, msg=bad)
+            self.assertIn("--max-tries must be", err)
+            self.assertEqual(out, "")
+
+    def test_cli_exhaustion_is_clean_error_with_no_partial_output(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "n", "--exclude-pattern", ".",
+             "--max-tries", "3", "--count", "5", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("after 3 tries", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_exclude_pattern_composes_with_save(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        os.unlink(path)  # must not exist yet, so --save creates it
+        try:
+            code, out, err = self._run_cli(
+                ["--pattern", "nn", "--exclude-pattern", "0",
+                 "--count", "3", "--save", path, "--quiet"])
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as f:
+                saved = f.read().splitlines()
+            self.assertEqual(saved, out.splitlines())
+            for line in saved:
+                self.assertNotIn("0", line)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+class TestSaveBeforePrint(unittest.TestCase):
+    """Regression (v1.10.0): --save used to print the password first
+    and fail afterwards, so a --save target that could not be opened
+    (e.g. a missing parent directory) still leaked the password on
+    stdout while exiting 2 — the user saw a password they believed
+    was saved, but it was not. Passwords are now saved before they
+    are printed, so a save failure prints nothing."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def _bad_path(self):
+        return os.path.join(tempfile.gettempdir(),
+                            "no-such-dir-xyz", "pw.txt")
+
+    def test_random_save_failure_prints_nothing(self):
+        bad = self._bad_path()
+        code, out, err = self._run_cli(
+            ["--length", "16", "--count", "3", "--save", bad, "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(bad))
+
+    def test_passphrase_save_failure_prints_nothing(self):
+        bad = self._bad_path()
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "3", "--count", "2",
+             "--save", bad, "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(bad))
+
+    def test_pattern_save_failure_prints_nothing(self):
+        bad = self._bad_path()
+        code, out, err = self._run_cli(
+            ["--pattern", "Cvcv-nnnn", "--count", "2",
+             "--save", bad, "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(bad))
+
+    def test_pronounceable_save_failure_prints_nothing(self):
+        bad = self._bad_path()
+        code, out, err = self._run_cli(
+            ["--pronounceable", "--length", "16", "--count", "2",
+             "--save", bad, "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(bad))
+
+    def test_save_success_still_prints_what_was_saved(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        os.unlink(path)  # must not exist yet, so --save creates it
+        try:
+            code, out, err = self._run_cli(
+                ["--length", "16", "--count", "2", "--save", path,
+                 "--quiet"])
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), out.splitlines())
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

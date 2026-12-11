@@ -14,6 +14,8 @@ Usage:
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
     python password_generator.py --pattern "Cvcv-nnnn"
+    python password_generator.py --length 24 --exclude-pattern 'admin|1234'
+    python password_generator.py --pattern "nnnn" --exclude-pattern 0
 """
 
 from __future__ import annotations
@@ -21,11 +23,12 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import secrets
 import string
 import sys
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -584,6 +587,64 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
 
 
 # ---------------------------------------------------------------------------
+# Excluding patterns (--exclude-pattern)
+#
+# Some sites forbid a substring (a username, "admin", a year, a
+# repeated run) or a shape (no digit at the start, no "123"). Rather
+# than shrinking the pool for every password, generate normally and
+# reject any candidate the regex matches, drawing again — up to
+# --max-tries attempts per password. The check is re.search, so the
+# pattern matches anywhere in the candidate, and it applies to every
+# mode: random passwords, --pattern, --pronounceable and
+# --passphrase (where it matches against the joined words).
+# ---------------------------------------------------------------------------
+def compile_exclude_pattern(pattern: str | None) -> re.Pattern[str] | None:
+    """Compile --exclude-pattern, or None when the flag was not given.
+
+    Raises ValueError with a plain-language message for an invalid
+    regular expression, so the CLI can fail cleanly before anything
+    is generated. Note an empty pattern is valid regex and matches
+    everything, so every candidate is rejected until --max-tries
+    runs out — that is the regex's honest meaning, not a special case.
+    """
+    if pattern is None:
+        return None
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(
+            f"--exclude-pattern is not a valid regular expression: {exc}")
+
+
+def generate_excluding(make_one, exclude_pattern: re.Pattern[str] | None,
+                       max_tries: int, *, what: str = "password",
+                       text_of=None):
+    """Draw from ``make_one()`` until one avoids ``exclude_pattern``.
+
+    ``make_one`` returns one candidate (a plain string, or a tuple
+    such as ``(password, bits)`` — then ``text_of`` picks the string
+    to test, defaulting to the candidate itself). With no pattern
+    this is a single draw, so existing behaviour is unchanged. When
+    every draw matches, raises ValueError after ``max_tries``
+    attempts instead of looping forever: a pattern that matches
+    almost everything the generator can produce (e.g. excluding
+    digits from a digits-only password) must fail loudly, not hang.
+    """
+    text_of = text_of or (lambda candidate: candidate)
+    for _ in range(max_tries):
+        candidate = make_one()
+        if exclude_pattern is None \
+                or not exclude_pattern.search(text_of(candidate)):
+            return candidate
+    raise ValueError(
+        f"could not generate a {what} avoiding the excluded pattern "
+        f"{exclude_pattern.pattern!r} after {max_tries} "
+        f"{'try' if max_tries == 1 else 'tries'} — the pattern may "
+        f"match almost everything this mode can generate; loosen the "
+        f"pattern or raise --max-tries")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -623,6 +684,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "--passphrase, --pronounceable or --pattern, whose "
                    "words, syllables and templates repeat characters "
                    "by design")
+    p.add_argument("--exclude-pattern", metavar="REGEX", default=None,
+                   help="reject generated passwords matching this regular "
+                   "expression (searched anywhere in the password) and "
+                   "regenerate instead, up to --max-tries attempts "
+                   "(e.g. --exclude-pattern 'admin|1234' for passwords "
+                   "that must not contain a substring); composes with "
+                   "--count, --save, --passphrase, --pattern and "
+                   "--pronounceable")
+    p.add_argument("--max-tries", type=int, default=None,
+                   help="how many times to retry generating a password "
+                   "that matches --exclude-pattern before giving up "
+                   "(default: 100, 1–10000); only applies with "
+                   "--exclude-pattern")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
@@ -717,6 +791,22 @@ def main(argv: list[str] | None = None) -> int:
                    "templates repeat characters by design, so there is "
                    "nothing to de-duplicate there")
 
+    # --max-tries is meaningless without a pattern to retry against:
+    # silently ignoring it would hide the mistake, the same rule this
+    # tool already applies to --words/--separator outside --passphrase.
+    if args.max_tries is not None and args.exclude_pattern is None:
+        raise fail("--max-tries only applies with --exclude-pattern: "
+                   "there is nothing to retry without a pattern to avoid")
+    max_tries = 100 if args.max_tries is None else args.max_tries
+    if max_tries < 1:
+        raise fail("--max-tries must be at least 1")
+    if max_tries > 10000:
+        raise fail("--max-tries must be at most 10000")
+    try:
+        exclude_pattern = compile_exclude_pattern(args.exclude_pattern)
+    except ValueError as exc:
+        raise fail(str(exc))
+
     if args.passphrase and args.length is not None:
         # --length sets the length of a random password; a passphrase
         # is sized by --words instead. It used to be silently ignored
@@ -755,15 +845,24 @@ def main(argv: list[str] | None = None) -> int:
             wordlist = WORDLIST
             list_desc = f"built-in {len(WORDLIST)}-word list"
         bits = entropy_bits(len(wordlist), words)
-        passwords = [generate_passphrase(words, separator, wordlist)
-                     for _ in range(args.count)]
-        for password in passwords:
-            print(password)
+        try:
+            passwords = [generate_excluding(
+                lambda: generate_passphrase(words, separator, wordlist),
+                exclude_pattern, max_tries, what="passphrase")
+                for _ in range(args.count)]
+        except ValueError as exc:
+            raise fail(str(exc))
         if args.save is not None:
             _save(passwords, args.save)
+        for password in passwords:
+            print(password)
         if not args.quiet:
+            excl_note = (f" (excluded pattern "
+                         f"{args.exclude_pattern!r})"
+                         if exclude_pattern is not None else "")
             _print_meter(f"# passphrase: {words} "
-                         f"{_plural(words, 'word')} from the {list_desc} "
+                         f"{_plural(words, 'word')} from the {list_desc}"
+                         f"{excl_note} "
                          f"— {strength_line(bits)}")
         return 0
 
@@ -797,33 +896,42 @@ def main(argv: list[str] | None = None) -> int:
         # reject a pattern whose unused group was excluded (a
         # letters-only pattern with all digits excluded must work).
         try:
-            passwords = [generate_pattern(
-                args.pattern,
-                lowercase=not args.no_lowercase,
-                uppercase=not args.no_uppercase,
-                digits=not args.no_digits,
-                symbols=not args.no_symbols,
-                exclude_ambiguous=args.no_ambiguous,
-                exclude_chars=args.exclude_chars or "",
-            ) for _ in range(args.count)]
+            passwords = [generate_excluding(
+                lambda: generate_pattern(
+                    args.pattern,
+                    lowercase=not args.no_lowercase,
+                    uppercase=not args.no_uppercase,
+                    digits=not args.no_digits,
+                    symbols=not args.no_symbols,
+                    exclude_ambiguous=args.no_ambiguous,
+                    exclude_chars=args.exclude_chars or "",
+                ),
+                exclude_pattern, max_tries, what="pattern password",
+                text_of=lambda pair: pair[0])
+                for _ in range(args.count)]
         except ValueError as exc:
             raise fail(str(exc))
         # Every draw from one template has the same entropy (same
         # placeholder sets), so one figure covers the whole batch.
         password, bits = passwords[0]
         saved = [password for password, _ in passwords]
-        for password in saved:
-            print(password)
         if args.save is not None:
             _save(saved, args.save)
+        for password in saved:
+            print(password)
         if not args.quiet:
+            excl_note = (f" (excluded pattern "
+                         f"{args.exclude_pattern!r})"
+                         if exclude_pattern is not None else "")
             if args.count == 1:
                 _print_meter(f"# pattern password: template "
-                             f"{args.pattern!r} (length {len(password)}) — "
+                             f"{args.pattern!r} (length {len(password)})"
+                             f"{excl_note} — "
                              f"{strength_line(bits)}")
             else:
                 _print_meter(f"# pattern passwords: {args.count} x template "
-                             f"{args.pattern!r} (length {len(password)}) — "
+                             f"{args.pattern!r} (length {len(password)})"
+                             f"{excl_note} — "
                              f"{strength_line(bits)}")
         return 0
 
@@ -841,27 +949,39 @@ def main(argv: list[str] | None = None) -> int:
         # printed only the last password's entropy.)
         min_bits: float | None = None
         passwords: list[str] = []
-        for _ in range(args.count):
-            password, pw_bits = generate_pronounceable(
-                length,
-                lowercase=not args.no_lowercase,
-                uppercase=not args.no_uppercase,
-                digits=not args.no_digits,
-                symbols=not args.no_symbols,
-            )
-            passwords.append(password)
-            print(password)
-            min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
+        try:
+            for _ in range(args.count):
+                password, pw_bits = generate_excluding(
+                    lambda: generate_pronounceable(
+                        length,
+                        lowercase=not args.no_lowercase,
+                        uppercase=not args.no_uppercase,
+                        digits=not args.no_digits,
+                        symbols=not args.no_symbols,
+                    ),
+                    exclude_pattern, max_tries,
+                    what="pronounceable password",
+                    text_of=lambda pair: pair[0])
+                passwords.append(password)
+                min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
+        except ValueError as exc:
+            raise fail(str(exc))
         if args.save is not None:
             _save(passwords, args.save)
+        for password in passwords:
+            print(password)
         if not args.quiet:
             assert min_bits is not None  # count >= 1, loop always runs
+            excl_note = (f" (excluded pattern "
+                         f"{args.exclude_pattern!r})"
+                         if exclude_pattern is not None else "")
             if args.count == 1:
                 _print_meter(f"# pronounceable password: length {length}, "
-                             f"syllable-based — {strength_line(min_bits)}")
+                             f"syllable-based{excl_note} — "
+                             f"{strength_line(min_bits)}")
             else:
                 _print_meter(f"# pronounceable passwords: {args.count} x length "
-                             f"{length}, syllable-based — weakest "
+                             f"{length}, syllable-based{excl_note} — weakest "
                              f"{strength_line(min_bits)}")
         return 0
 
@@ -899,13 +1019,18 @@ def main(argv: list[str] | None = None) -> int:
 
     bits = (entropy_bits_no_repeat(len(pool), length) if args.no_repeat
             else entropy_bits(len(pool), length))
-    passwords = [generate_password(length, pool, groups,
-                                   no_repeat=args.no_repeat)
-                 for _ in range(args.count)]
-    for password in passwords:
-        print(password)
+    try:
+        passwords = [generate_excluding(
+            lambda: generate_password(length, pool, groups,
+                                      no_repeat=args.no_repeat),
+            exclude_pattern, max_tries)
+            for _ in range(args.count)]
+    except ValueError as exc:
+        raise fail(str(exc))
     if args.save is not None:
         _save(passwords, args.save)
+    for password in passwords:
+        print(password)
     if not args.quiet:
         notes = []
         if args.no_ambiguous:
@@ -914,6 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
             notes.append(f"excluded {args.exclude_chars!r}")
         if args.no_repeat:
             notes.append("no repeated characters")
+        if exclude_pattern is not None:
+            notes.append(f"excluded pattern {args.exclude_pattern!r}")
         exclusion_note = f" ({'; '.join(notes)})" if notes else ""
         _print_meter(f"# password: length {length}, {len(pool)}-char pool"
                      f"{exclusion_note} — {strength_line(bits)}")

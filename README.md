@@ -37,6 +37,15 @@ standard library only, fully offline.
   The meter reports the sampling entropy
   (`log2(pool) + log2(pool-1) + …`), which is slightly lower than the
   with-replacement figure.
+- `--exclude-pattern REGEX` (new in v1.10.0) rejects any generated
+  password the regex matches (searched anywhere in the password) and
+  regenerates instead, up to `--max-tries` attempts (default 100) —
+  for sites that forbid a substring or a shape, e.g.
+  `--exclude-pattern 'admin|1234'`. It composes with `--count`,
+  `--save`, `--passphrase`, `--pattern` and `--pronounceable`; an
+  invalid regex, `--max-tries` without `--exclude-pattern`, and a
+  pattern no candidate can avoid are all clean errors with exit
+  code 2 and no partial output.
 - `--save FILE` appends each generated password/passphrase to a file,
   one per line (new in v1.9.0) — the file is created with mode 0600 if
   it does not exist, an existing file is appended to, and a short
@@ -78,6 +87,13 @@ python3 password_generator.py --length 24 --exclude-chars '{}'
 
 # No character twice (some sites reject repeated characters)
 python3 password_generator.py --length 24 --no-repeat
+
+# Never contain a forbidden substring or shape — regenerate until
+# the password avoids it (up to 100 tries by default)
+python3 password_generator.py --length 24 --exclude-pattern 'admin|1234'
+
+# Four-digit PINs that never contain a zero
+python3 password_generator.py --pattern "nnnn" --exclude-pattern 0
 
 # Digits only, 8 characters (e.g. a PIN — see Honest limits)
 python3 password_generator.py --no-lowercase --no-uppercase --no-symbols --length 8
@@ -135,6 +151,8 @@ meter reports the weakest of the batch.
 | `--no-ambiguous` | off | Exclude look-alike characters (`l`, `I`, `1`, `O`, `0`, `\|`) from random passwords; not valid with `--passphrase`/`--pronounceable` |
 | `--exclude-chars CHARS` | — | Exclude exactly these characters from random passwords and `--pattern` placeholder sets; combines with `--no-ambiguous`; not valid with `--passphrase`/`--pronounceable` |
 | `--no-repeat` | off | No character appears twice in a random password (draws without replacement); `--length` must not exceed the pool size; not valid with `--passphrase`/`--pronounceable`/`--pattern` |
+| `--exclude-pattern REGEX` | — | Reject generated passwords matching this regex (searched anywhere in the password) and regenerate instead, up to `--max-tries` attempts; composes with `--count`, `--save`, `--passphrase`, `--pattern` and `--pronounceable` |
+| `--max-tries N` | 100 | How many times to retry generating a password that matches `--exclude-pattern` before giving up (1–10000); only applies with `--exclude-pattern` |
 | `--passphrase` | off | Generate a word passphrase instead |
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--pattern TEMPLATE` | — | Generate a password from a custom template (see Custom patterns); mutually exclusive with `--passphrase`/`--pronounceable`, and `--length` does not apply with it |
@@ -164,6 +182,43 @@ This tool still does not store, sync, or check anything by itself:
 `--save` only writes where you tell it to. Keep the file somewhere
 safe (ideally encrypted), and prefer a password manager for anything
 important.
+
+Fixed in v1.10.0: passwords are now saved *before* they are printed,
+so a `--save` failure (e.g. a missing parent directory) exits 2
+without printing anything. Previously the password was printed to
+stdout and the save failed afterwards — the user saw a password they
+believed was saved, but it was not.
+
+## Excluding patterns (`--exclude-pattern`)
+
+`--exclude-pattern REGEX` rejects any generated password the regex
+matches and draws again, up to `--max-tries` attempts (default 100,
+1–10000). The regex is searched anywhere in the candidate
+(`re.search`), so `'admin'` forbids the substring anywhere and
+`'^\\d'` forbids a leading digit. It applies to every mode — random
+passwords, `--pattern`, `--pronounceable` and `--passphrase` (where
+it matches against the joined words) — and composes with `--count`
+and `--save`: a batch that cannot avoid the pattern fails with exit
+code 2 and no partial output, not a half-printed batch.
+
+```bash
+python3 password_generator.py --length 24 --exclude-pattern 'admin|1234'
+python3 password_generator.py --pattern "nnnn" --exclude-pattern 0
+python3 password_generator.py --passphrase --words 5 --exclude-pattern 'love|qwerty'
+python3 password_generator.py --length 24 --exclude-pattern '^a' --max-tries 500
+```
+
+Two things to know. First, the pattern is a filter on the output,
+not a change to the pool: excluding `0` from a 4-digit PIN still
+draws digits uniformly from 0–9 and retries, so the result is
+uniform over the allowed set — but if the pattern matches almost
+everything a mode can produce (excluding digits from a digits-only
+password, or `.` from anything), every attempt fails and the tool
+exits 2 after `--max-tries` tries instead of hanging. Second, the
+meter is unchanged by the filter: it reports the entropy of the
+generation method, and rejecting a few candidates does not make the
+survivors weaker — it makes the *set* smaller, which the meter does
+not try to price in.
 
 ## Strength meter
 
