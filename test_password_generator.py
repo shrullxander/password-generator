@@ -5,6 +5,7 @@ Run:  python3 -m unittest test_password_generator -v
 """
 
 import io
+import json
 import math
 import os
 import re
@@ -1280,6 +1281,201 @@ class TestSaveBeforePrint(unittest.TestCase):
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+
+class TestJsonOutput(unittest.TestCase):
+    """--json (v1.11.0): one machine-readable JSON object on stdout
+    for scripting, in every mode."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_random_password_json(self):
+        code, out, err = self._run_cli(["--length", "16", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "password")
+        self.assertEqual(data["count"], 1)
+        (item,) = data["passwords"]
+        self.assertEqual(len(item["password"]), 16)
+        self.assertEqual(item["length"], 16)
+        self.assertAlmostEqual(item["entropy_bits"],
+                               round(16 * math.log2(94), 2), places=9)
+        self.assertEqual(item["rating"], "Very strong")
+        self.assertEqual(item["strength"], "STRONG")
+        # The meter is in the JSON, not repeated on stderr.
+        self.assertNotIn("bits of entropy", err)
+
+    def test_json_count_and_exclude_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--length", "16", "--count", "5",
+             "--exclude-pattern", "0", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["count"], 5)
+        self.assertEqual(len(data["passwords"]), 5)
+        for item in data["passwords"]:
+            self.assertNotIn("0", item["password"])
+
+    def test_json_passphrase_and_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--passphrase", "--words", "3", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "passphrase")
+        self.assertEqual(len(data["passwords"][0]["password"]
+                             .split("-")), 3)
+        self.assertAlmostEqual(
+            data["passwords"][0]["entropy_bits"],
+            round(pg.entropy_bits(len(pg.WORDLIST), 3), 2), places=9)
+
+        code, out, _ = self._run_cli(
+            ["--pattern", "Cvcv-nnnn", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "pattern")
+        item = data["passwords"][0]
+        self.assertRegex(item["password"],
+                         r"^[A-Z][aeiou][a-z][aeiou]-\d{4}$")
+        expected = (2 * math.log2(26) + 2 * math.log2(5)
+                    + 4 * math.log2(10))
+        self.assertAlmostEqual(item["entropy_bits"],
+                               round(expected, 2), places=9)
+        self.assertEqual(item["rating"], "Very weak")
+        self.assertEqual(item["strength"], "WEAK")
+
+    def test_json_pronounceable_bits_are_per_item(self):
+        # Pronounceable draws differ, so each item carries its own
+        # bits (the plain meter reports only the weakest).
+        real = pg.generate_pronounceable
+        bits_iter = iter([50.0, 30.0])
+        try:
+            pg.generate_pronounceable = \
+                lambda *a, **k: ("x" * 16, next(bits_iter))
+            code, out, err = self._run_cli(
+                ["--pronounceable", "--length", "16", "--count", "2",
+                 "--json"])
+        finally:
+            pg.generate_pronounceable = real
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "pronounceable")
+        self.assertEqual([i["entropy_bits"] for i in data["passwords"]],
+                         [50.0, 30.0])
+        self.assertEqual([i["strength"] for i in data["passwords"]],
+                         ["OK", "WEAK"])
+        self.assertNotIn("bits of entropy", err)
+
+    def test_json_escapes_special_characters(self):
+        # A literal quote (escaped placeholder) must survive the
+        # round trip through a real JSON parser.
+        code, out, _ = self._run_cli(
+            ["--pattern", '\\"nn', "--json"])
+        self.assertEqual(code, 0)
+        password = json.loads(out)["passwords"][0]["password"]
+        self.assertTrue(password.startswith('"'))
+        self.assertRegex(password, r'^"\d\d$')
+
+    def test_json_save_writes_plain_passwords(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        os.unlink(path)  # must not exist yet, so --save creates it
+        try:
+            code, out, err = self._run_cli(
+                ["--length", "12", "--count", "3",
+                 "--save", path, "--json"])
+            self.assertEqual(code, 0)
+            data = json.loads(out)  # stdout still pure JSON
+            with open(path, encoding="utf-8") as f:
+                saved = f.read().splitlines()
+            self.assertEqual(
+                saved, [i["password"] for i in data["passwords"]])
+            self.assertIn(f"Saved 3 password(s) to {path}", err)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_json_save_failure_prints_no_json(self):
+        bad = os.path.join(tempfile.gettempdir(),
+                           "no-such-dir-xyz", "pw.txt")
+        code, out, err = self._run_cli(
+            ["--length", "16", "--save", bad, "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot open --save file", err)
+        self.assertEqual(out, "")
+
+    def test_json_quiet_conflict_is_clean_error(self):
+        code, out, err = self._run_cli(["--json", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertIn("--json and --quiet do not combine", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_json_error_leaves_stdout_empty(self):
+        # Errors stay plain text on stderr, exit 2, no partial JSON.
+        code, out, err = self._run_cli(
+            ["--length", "16", "--exclude-pattern", "[", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("not a valid regular expression", err)
+        self.assertEqual(out, "")
+
+
+class TestPassphraseCharsetFlagsRejected(unittest.TestCase):
+    """Regression (v1.11.0): the character-set flags were silently
+    ignored with --passphrase, so `--passphrase --no-lowercase
+    --no-uppercase --no-digits --no-symbols` still printed a lowercase
+    passphrase — the exact opposite of --no-lowercase, with no hint
+    the flags did nothing."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_each_charset_flag_rejected_with_passphrase(self):
+        for flag in ("--no-lowercase", "--no-uppercase",
+                     "--no-digits", "--no-symbols"):
+            code, out, err = self._run_cli(
+                ["--passphrase", flag, "--quiet"])
+            self.assertEqual(code, 2, msg=flag)
+            self.assertIn(f"{flag} does not apply with --passphrase",
+                          err, msg=flag)
+            self.assertNotIn("Traceback", err, msg=flag)
+            self.assertEqual(out, "", msg=flag)
+
+    def test_all_charset_flags_named_together(self):
+        code, out, err = self._run_cli(
+            ["--passphrase", "--no-lowercase", "--no-uppercase",
+             "--no-digits", "--no-symbols"])
+        self.assertEqual(code, 2)
+        self.assertIn("do not apply with --passphrase", err)
+        for flag in ("--no-lowercase", "--no-uppercase",
+                     "--no-digits", "--no-symbols"):
+            self.assertIn(flag, err)
+        self.assertEqual(out, "")
+
+    def test_passphrase_without_charset_flags_still_works(self):
+        code, out, _ = self._run_cli(["--passphrase", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().split("-")), 4)
+
+    def test_charset_flags_still_work_in_other_modes(self):
+        for argv in (["--length", "12", "--no-symbols", "--quiet"],
+                     ["--pronounceable", "--no-digits", "--quiet"],
+                     ["--pattern", "Cccc", "--no-digits", "--quiet"]):
+            code, out, _ = self._run_cli(argv)
+            self.assertEqual(code, 0, msg=argv)
+            self.assertEqual(len(out.splitlines()), 1, msg=argv)
 
 
 if __name__ == "__main__":

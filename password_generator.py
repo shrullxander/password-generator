@@ -16,11 +16,13 @@ Usage:
     python password_generator.py --pattern "Cvcv-nnnn"
     python password_generator.py --length 24 --exclude-pattern 'admin|1234'
     python password_generator.py --pattern "nnnn" --exclude-pattern 0
+    python password_generator.py --length 24 --count 3 --json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -28,7 +30,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -208,6 +210,52 @@ def _save(passwords: list[str], path: str) -> None:
     except ValueError as exc:
         raise fail(str(exc))
     print(f"Saved {len(passwords)} password(s) to {path}", file=sys.stderr)
+
+
+def _emit(items: list[tuple[str, float]], mode: str, *,
+          as_json: bool, quiet: bool, save_path: str | None,
+          meter: str) -> None:
+    """Print a generated batch in plain or --json form.
+
+    ``items`` is (password, entropy_bits) per password — the bits are
+    per item because --pronounceable draws differ slightly, while the
+    other modes share one figure. Saving happens before anything is
+    printed (a --save failure must not leak a password the user
+    believes was saved), and --save always writes the plain passwords
+    one per line, even with --json: the file format does not change
+    with the stdout format.
+
+    With ``as_json`` stdout is exactly one JSON object —
+    ``{"mode": ..., "count": N, "passwords": [{"password": ...,
+    "length": ..., "entropy_bits": ..., "rating": ...,
+    "strength": ...}, ...]}`` — and the strength meter is not printed
+    at all (its figures are in the JSON), so stdout stays parseable
+    as-is. Errors never reach here: they stay plain text on stderr
+    with exit code 2 and nothing on stdout, JSON mode included.
+    """
+    passwords = [password for password, _ in items]
+    if save_path is not None:
+        _save(passwords, save_path)
+    if as_json:
+        print(json.dumps({
+            "mode": mode,
+            "count": len(items),
+            "passwords": [
+                {
+                    "password": password,
+                    "length": len(password),
+                    "entropy_bits": round(bits, 2),
+                    "rating": rating(bits),
+                    "strength": strength_label(bits),
+                }
+                for password, bits in items
+            ],
+        }))
+        return
+    for password in passwords:
+        print(password)
+    if not quiet:
+        _print_meter(meter)
 
 
 # ---------------------------------------------------------------------------
@@ -725,8 +773,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "exist; an existing file is appended to, never "
                    "truncated); composes with --count, --passphrase, "
                    "--pronounceable and --pattern")
+    p.add_argument("--json", action="store_true",
+                   help="print one JSON object instead of plain lines: "
+                   "{mode, count, passwords: [{password, length, "
+                   "entropy_bits, rating, strength}]} for scripting; "
+                   "composes with --count, --save, --exclude-pattern "
+                   "and every mode; the strength meter is not printed "
+                   "(its figures are in the JSON), so --quiet does "
+                   "not combine with --json")
     p.add_argument("--quiet", action="store_true",
-                   help="print only the password(s), no strength meter")
+                   help="print only the password(s), no strength meter; "
+                   "not valid with --json, which already suppresses "
+                   "the meter")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
 
@@ -753,6 +811,38 @@ def main(argv: list[str] | None = None) -> int:
         # Fail before anything is generated or printed, so a bad
         # --save target never produces partial output.
         raise fail(f"--save path is a directory, not a file: {args.save}")
+
+    if args.json and args.quiet:
+        # --quiet suppresses the strength meter; --json already does
+        # that (the figures are in the JSON), so combining them would
+        # silently ignore --quiet — the same silent-ignore this tool
+        # rejects for --words/--separator outside --passphrase.
+        raise fail("--json and --quiet do not combine: --json already "
+                   "suppresses the strength meter (entropy and rating "
+                   "are in the JSON), so there is nothing for --quiet "
+                   "to suppress")
+
+    if args.passphrase:
+        # Passphrase words are lowercase letters from the word list;
+        # the character-set flags used to be silently ignored here,
+        # so `--passphrase --no-lowercase --no-uppercase --no-digits
+        # --no-symbols` still printed a lowercase passphrase — the
+        # exact opposite of --no-lowercase, with no hint the flags
+        # did nothing. Reject them instead, like --no-ambiguous and
+        # --exclude-chars already are for passphrases.
+        charset_flags = [flag for flag, given in (
+            ("--no-lowercase", args.no_lowercase),
+            ("--no-uppercase", args.no_uppercase),
+            ("--no-digits", args.no_digits),
+            ("--no-symbols", args.no_symbols),
+        ) if given]
+        if charset_flags:
+            verb = "does" if len(charset_flags) == 1 else "do"
+            raise fail(f"{' and '.join(charset_flags)} {verb} not apply "
+                       f"with --passphrase: passphrase words are "
+                       f"lowercase letters from the word list, so "
+                       f"character-set flags have nothing to exclude "
+                       f"there")
 
     if args.wordlist is not None and not args.passphrase:
         raise fail("--wordlist requires --passphrase: custom wordlists "
@@ -852,18 +942,15 @@ def main(argv: list[str] | None = None) -> int:
                 for _ in range(args.count)]
         except ValueError as exc:
             raise fail(str(exc))
-        if args.save is not None:
-            _save(passwords, args.save)
-        for password in passwords:
-            print(password)
-        if not args.quiet:
-            excl_note = (f" (excluded pattern "
-                         f"{args.exclude_pattern!r})"
-                         if exclude_pattern is not None else "")
-            _print_meter(f"# passphrase: {words} "
-                         f"{_plural(words, 'word')} from the {list_desc}"
-                         f"{excl_note} "
-                         f"— {strength_line(bits)}")
+        excl_note = (f" (excluded pattern "
+                     f"{args.exclude_pattern!r})"
+                     if exclude_pattern is not None else "")
+        _emit([(password, bits) for password in passwords],
+              "passphrase", as_json=args.json, quiet=args.quiet,
+              save_path=args.save,
+              meter=(f"# passphrase: {words} "
+                     f"{_plural(words, 'word')} from the {list_desc}"
+                     f"{excl_note} — {strength_line(bits)}"))
         return 0
 
     # --length is only meaningful for password modes. It used to be
@@ -914,25 +1001,19 @@ def main(argv: list[str] | None = None) -> int:
         # Every draw from one template has the same entropy (same
         # placeholder sets), so one figure covers the whole batch.
         password, bits = passwords[0]
-        saved = [password for password, _ in passwords]
-        if args.save is not None:
-            _save(saved, args.save)
-        for password in saved:
-            print(password)
-        if not args.quiet:
-            excl_note = (f" (excluded pattern "
-                         f"{args.exclude_pattern!r})"
-                         if exclude_pattern is not None else "")
-            if args.count == 1:
-                _print_meter(f"# pattern password: template "
-                             f"{args.pattern!r} (length {len(password)})"
-                             f"{excl_note} — "
-                             f"{strength_line(bits)}")
-            else:
-                _print_meter(f"# pattern passwords: {args.count} x template "
-                             f"{args.pattern!r} (length {len(password)})"
-                             f"{excl_note} — "
-                             f"{strength_line(bits)}")
+        excl_note = (f" (excluded pattern "
+                     f"{args.exclude_pattern!r})"
+                     if exclude_pattern is not None else "")
+        if args.count == 1:
+            meter = (f"# pattern password: template "
+                     f"{args.pattern!r} (length {len(password)})"
+                     f"{excl_note} — {strength_line(bits)}")
+        else:
+            meter = (f"# pattern passwords: {args.count} x template "
+                     f"{args.pattern!r} (length {len(password)})"
+                     f"{excl_note} — {strength_line(bits)}")
+        _emit(passwords, "pattern", as_json=args.json,
+              quiet=args.quiet, save_path=args.save, meter=meter)
         return 0
 
     if args.pronounceable:
@@ -948,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         # this fix the loop overwrote `bits` each iteration and the meter
         # printed only the last password's entropy.)
         min_bits: float | None = None
-        passwords: list[str] = []
+        passwords: list[tuple[str, float]] = []
         try:
             for _ in range(args.count):
                 password, pw_bits = generate_excluding(
@@ -962,27 +1043,24 @@ def main(argv: list[str] | None = None) -> int:
                     exclude_pattern, max_tries,
                     what="pronounceable password",
                     text_of=lambda pair: pair[0])
-                passwords.append(password)
+                passwords.append((password, pw_bits))
                 min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
         except ValueError as exc:
             raise fail(str(exc))
-        if args.save is not None:
-            _save(passwords, args.save)
-        for password in passwords:
-            print(password)
-        if not args.quiet:
-            assert min_bits is not None  # count >= 1, loop always runs
-            excl_note = (f" (excluded pattern "
-                         f"{args.exclude_pattern!r})"
-                         if exclude_pattern is not None else "")
-            if args.count == 1:
-                _print_meter(f"# pronounceable password: length {length}, "
-                             f"syllable-based{excl_note} — "
-                             f"{strength_line(min_bits)}")
-            else:
-                _print_meter(f"# pronounceable passwords: {args.count} x length "
-                             f"{length}, syllable-based{excl_note} — weakest "
-                             f"{strength_line(min_bits)}")
+        assert min_bits is not None  # count >= 1, loop always runs
+        excl_note = (f" (excluded pattern "
+                     f"{args.exclude_pattern!r})"
+                     if exclude_pattern is not None else "")
+        if args.count == 1:
+            meter = (f"# pronounceable password: length {length}, "
+                     f"syllable-based{excl_note} — "
+                     f"{strength_line(min_bits)}")
+        else:
+            meter = (f"# pronounceable passwords: {args.count} x length "
+                     f"{length}, syllable-based{excl_note} — weakest "
+                     f"{strength_line(min_bits)}")
+        _emit(passwords, "pronounceable", as_json=args.json,
+              quiet=args.quiet, save_path=args.save, meter=meter)
         return 0
 
     # The charset pool is built here, not earlier: only the random
@@ -1027,23 +1105,21 @@ def main(argv: list[str] | None = None) -> int:
             for _ in range(args.count)]
     except ValueError as exc:
         raise fail(str(exc))
-    if args.save is not None:
-        _save(passwords, args.save)
-    for password in passwords:
-        print(password)
-    if not args.quiet:
-        notes = []
-        if args.no_ambiguous:
-            notes.append("ambiguous characters excluded")
-        if args.exclude_chars:
-            notes.append(f"excluded {args.exclude_chars!r}")
-        if args.no_repeat:
-            notes.append("no repeated characters")
-        if exclude_pattern is not None:
-            notes.append(f"excluded pattern {args.exclude_pattern!r}")
-        exclusion_note = f" ({'; '.join(notes)})" if notes else ""
-        _print_meter(f"# password: length {length}, {len(pool)}-char pool"
-                     f"{exclusion_note} — {strength_line(bits)}")
+    notes = []
+    if args.no_ambiguous:
+        notes.append("ambiguous characters excluded")
+    if args.exclude_chars:
+        notes.append(f"excluded {args.exclude_chars!r}")
+    if args.no_repeat:
+        notes.append("no repeated characters")
+    if exclude_pattern is not None:
+        notes.append(f"excluded pattern {args.exclude_pattern!r}")
+    exclusion_note = f" ({'; '.join(notes)})" if notes else ""
+    _emit([(password, bits) for password in passwords],
+          "password", as_json=args.json, quiet=args.quiet,
+          save_path=args.save,
+          meter=(f"# password: length {length}, {len(pool)}-char pool"
+                 f"{exclusion_note} — {strength_line(bits)}"))
     return 0
 
 

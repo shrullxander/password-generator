@@ -46,6 +46,9 @@ standard library only, fully offline.
   invalid regex, `--max-tries` without `--exclude-pattern`, and a
   pattern no candidate can avoid are all clean errors with exit
   code 2 and no partial output.
+- `--json` (new in v1.11.0) prints one machine-readable JSON object
+  instead of plain lines — mode, count, and per-password entropy,
+  rating and strength label — for scripting; see JSON output below.
 - `--save FILE` appends each generated password/passphrase to a file,
   one per line (new in v1.9.0) — the file is created with mode 0600 if
   it does not exist, an existing file is appended to, and a short
@@ -127,6 +130,10 @@ python3 password_generator.py --length 24 --save passwords.txt
 # Save three passwords at once, or a passphrase, the same way
 python3 password_generator.py --length 24 --count 3 --save passwords.txt
 python3 password_generator.py --passphrase --words 6 --save passwords.txt
+
+# Machine-readable JSON for scripting (one object, every mode)
+python3 password_generator.py --length 24 --count 3 --json
+python3 password_generator.py --passphrase --words 6 --json
 ```
 
 Passwords are printed to **stdout** (one per line, so output pipes
@@ -160,8 +167,48 @@ meter reports the weakest of the batch.
 | `--separator S` | `-` | Word separator for passphrases |
 | `--wordlist FILE` | — | Custom wordlist file for passphrases (requires `--passphrase`) |
 | `--save FILE` | — | Append each generated password/passphrase to FILE, one per line (created with mode 0600 if new; an existing file is appended to, never truncated); a directory is an error; the confirmation (`Saved N password(s) to FILE`) goes to stderr |
-| `--quiet` | off | Suppress the strength meter |
+| `--json` | off | Print one JSON object (`mode`, `count`, per-password `password`/`length`/`entropy_bits`/`rating`/`strength`) instead of plain lines; composes with `--count`, `--save`, `--exclude-pattern` and every mode; the meter is not printed, so `--quiet` does not combine with it |
+| `--quiet` | off | Suppress the strength meter; not valid with `--json`, which already suppresses it |
 | `--version` | — | Print version and exit |
+
+## JSON output (`--json`)
+
+`--json` (new in v1.11.0) replaces the plain one-per-line output with
+exactly one JSON object on stdout, for scripts that need the entropy
+figures as well as the passwords:
+
+```bash
+$ python3 password_generator.py --length 16 --count 2 --json
+{"mode": "password", "count": 2, "passwords": [{"password": "...", "length": 16, "entropy_bits": 104.87, "rating": "Very strong", "strength": "STRONG"}, {"password": "...", "length": 16, "entropy_bits": 104.87, "rating": "Very strong", "strength": "STRONG"}]}
+```
+
+`mode` is `password`, `passphrase`, `pronounceable` or `pattern`;
+`entropy_bits` is rounded to two decimals, `rating` is the meter's
+plain-language rating and `strength` its `WEAK`/`OK`/`STRONG` label.
+Entropy is per password: every item in a random, passphrase or
+pattern batch shares one figure, while `--pronounceable` draws differ
+slightly, so each item carries its own (the plain meter reports only
+the weakest of the batch). The strength meter is not printed at all
+in JSON mode — its figures are in the JSON — so `--json --quiet` is a
+clean error with exit code 2 rather than a silently ignored flag.
+
+`--json` composes with `--count`, `--exclude-pattern` and every mode.
+With `--save`, the file still gets the plain passwords one per line
+(the file format does not change with the stdout format) and the
+`Saved N password(s) to FILE` confirmation still goes to stderr, so
+stdout stays parseable as-is; a `--save` failure prints no JSON at
+all. Errors in general stay plain text on stderr with exit code 2 and
+nothing on stdout, JSON mode included — check the exit code before
+parsing.
+
+Fixed in v1.11.0: the character-set flags (`--no-lowercase`,
+`--no-uppercase`, `--no-digits`, `--no-symbols`) used to be silently
+ignored with `--passphrase`, so `--passphrase --no-lowercase
+--no-uppercase --no-digits --no-symbols` still printed a lowercase
+passphrase. They are now rejected with exit code 2, like
+`--no-ambiguous` and `--exclude-chars` already were for passphrases:
+passphrase words are lowercase letters from the word list, so there
+is nothing for those flags to exclude.
 
 ## Saving generated passwords (`--save`)
 
