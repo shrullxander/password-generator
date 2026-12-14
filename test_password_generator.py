@@ -1305,8 +1305,10 @@ class TestJsonOutput(unittest.TestCase):
         (item,) = data["passwords"]
         self.assertEqual(len(item["password"]), 16)
         self.assertEqual(item["length"], 16)
-        self.assertAlmostEqual(item["entropy_bits"],
-                               round(16 * math.log2(94), 2), places=9)
+        # Exact figure (v1.13.0): the one-per-class guarantee shrinks
+        # the outcome space below 94**16, so this is 104.59, not the
+        # 104.87 the meter used to claim.
+        self.assertAlmostEqual(item["entropy_bits"], 104.59, places=9)
         self.assertEqual(item["rating"], "Very strong")
         self.assertEqual(item["strength"], "STRONG")
         # The meter is in the JSON, not repeated on stderr.
@@ -1476,6 +1478,388 @@ class TestPassphraseCharsetFlagsRejected(unittest.TestCase):
             code, out, _ = self._run_cli(argv)
             self.assertEqual(code, 0, msg=argv)
             self.assertEqual(len(out.splitlines()), 1, msg=argv)
+
+
+
+
+class TestMinEntropy(unittest.TestCase):
+    """--min-entropy BITS (v1.12.0): entropy floor for every mode.
+
+    Fixed-entropy modes (random/passphrase/pattern) fail at once when
+    the floor is above their figure; --pronounceable draws vary, so it
+    regenerates up to --max-tries.
+    """
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_random_meeting_floor_passes(self):
+        code, out, err = self._run_cli(
+            ["--length", "24", "--min-entropy", "128", "--count", "3"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 3)
+        self.assertIn("min entropy 128 bits", err)
+
+    def test_random_below_floor_fails_cleanly(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-entropy", "128"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("cannot be met", err)
+        self.assertIn("104.6", err)  # exact, see v1.13.0
+
+    def test_passphrase_and_pattern_below_floor_fail_cleanly(self):
+        for argv in (["--passphrase", "--words", "4",
+                      "--min-entropy", "80"],
+                     ["--pattern", "Cvcv-nnnn", "--min-entropy", "80"]):
+            code, out, err = self._run_cli(argv)
+            self.assertEqual(code, 2, msg=argv)
+            self.assertEqual(out, "", msg=argv)
+            self.assertIn("cannot be met", err, msg=argv)
+
+    def test_passphrase_and_pattern_meeting_floor_pass(self):
+        code, out, _ = self._run_cli(
+            ["--passphrase", "--words", "8", "--min-entropy", "80",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().split("-")), 8)
+        code, out, _ = self._run_cli(
+            ["--pattern", "CCCCccccnnnnssssssss", "--min-entropy", "80",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip()), 20)
+
+    def test_pronounceable_retries_until_floor_met(self):
+        code, out, err = self._run_cli(
+            ["--pronounceable", "--length", "20", "--min-entropy", "80",
+             "--count", "5", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(len(data["passwords"]), 5)
+        for item in data["passwords"]:
+            self.assertGreaterEqual(item["entropy_bits"], 80)
+
+    def test_pronounceable_unreachable_floor_exhausts_cleanly(self):
+        code, out, err = self._run_cli(
+            ["--pronounceable", "--length", "8", "--min-entropy", "200",
+             "--max-tries", "5"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("at least 200 bits", err)
+        self.assertIn("after 5 tries", err)
+
+    def test_composes_with_exclude_pattern(self):
+        code, out, _ = self._run_cli(
+            ["--length", "24", "--min-entropy", "128",
+             "--exclude-pattern", "admin|1234", "--count", "3",
+             "--quiet"])
+        self.assertEqual(code, 0)
+        for pw in out.splitlines():
+            self.assertNotRegex(pw, "admin|1234")
+
+    def test_max_tries_applies_with_min_entropy_alone(self):
+        code, out, _ = self._run_cli(
+            ["--pronounceable", "--length", "20", "--min-entropy", "60",
+             "--max-tries", "50", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_invalid_floor_rejected(self):
+        for bad in ("0", "-5", "nan", "inf", "10001"):
+            code, out, err = self._run_cli(
+                ["--length", "24", "--min-entropy", bad])
+            self.assertEqual(code, 2, msg=bad)
+            self.assertEqual(out, "", msg=bad)
+            self.assertIn("--min-entropy must be", err, msg=bad)
+
+    def test_fractional_floor(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-entropy", "104.5"])
+        self.assertEqual(code, 0)
+        self.assertIn("min entropy 104.5 bits", err)
+
+    def test_generate_excluding_entropy_filter(self):
+        draws = iter([("weak", 10.0), ("strong", 90.0)])
+        got = pg.generate_excluding(
+            lambda: next(draws), None, 5,
+            min_entropy=80, bits_of=lambda pair: pair[1])
+        self.assertEqual(got, ("strong", 90.0))
+        with self.assertRaisesRegex(ValueError, "at least 80 bits"):
+            pg.generate_excluding(
+                lambda: ("weak", 10.0), None, 3,
+                min_entropy=80, bits_of=lambda pair: pair[1])
+
+
+class TestWordlistBom(unittest.TestCase):
+    """Regression (v1.12.0): a UTF-8 BOM in a wordlist file used to
+    smuggle U+FEFF into the first word, and from there into every
+    passphrase using it (invisible, so the passphrase never matched
+    what the user typed back)."""
+
+    def test_bom_stripped_from_first_word(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\xef\xbb\xbfhello\nworld\n")
+        try:
+            self.assertEqual(pg.load_wordlist(path), ["hello", "world"])
+        finally:
+            os.unlink(path)
+
+    def test_bom_wordlist_passphrase_has_no_bom(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\xef\xbb\xbfhello\n")
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = pg.main(["--passphrase", "--words", "2",
+                                "--wordlist", path, "--quiet"])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().strip(), "hello-hello")
+            self.assertNotIn("\ufeff", out.getvalue())
+        finally:
+            os.unlink(path)
+
+
+class TestExactEntropy(unittest.TestCase):
+    """Regression (v1.13.0): the meter claimed length*log2(pool) even
+    though the one-per-class guarantee shrinks the outcome space —
+    a 4-char default password claimed ~26.2 bits (and passed
+    --min-entropy 25) when only 26*26*10*32*4! outcomes exist."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_length4_exact_bits(self):
+        self.assertAlmostEqual(
+            pg.password_entropy_bits(94, [26, 26, 10, 32], 4),
+            math.log2(26 * 26 * 10 * 32 * 24), places=9)
+
+    def test_shorter_than_groups_is_plain_pool(self):
+        self.assertAlmostEqual(
+            pg.password_entropy_bits(94, [26, 26, 10, 32], 2),
+            2 * math.log2(94), places=9)
+
+    def test_no_repeat_exact_bits(self):
+        # Digits only, no repeat: P(10, 3) outcomes.
+        self.assertAlmostEqual(
+            pg.password_entropy_bits(10, [10], 3, no_repeat=True),
+            math.log2(10 * 9 * 8), places=9)
+        # All classes, length 4, no repeat: same support as with
+        # replacement (every class exactly once, all chars distinct).
+        self.assertAlmostEqual(
+            pg.password_entropy_bits(94, [26, 26, 10, 32], 4,
+                                     no_repeat=True),
+            math.log2(26 * 26 * 10 * 32 * 24), places=9)
+
+    def test_min_entropy_25_now_refuses_length4(self):
+        code, out, err = self._run_cli(
+            ["--length", "4", "--min-entropy", "25"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("22.3", err)
+
+
+class TestMinDigits(unittest.TestCase):
+    """--min-digits N (v1.13.0): at least N digits in every mode."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _digits(text):
+        return sum(c.isdigit() for c in text)
+
+    def test_random_guarantees_digits_and_classes(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-digits", "6", "--count", "20"])
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("at least 6 digits", err)
+        for pw in out.splitlines():
+            self.assertEqual(len(pw), 16)
+            self.assertGreaterEqual(self._digits(pw), 6)
+            self.assertTrue(any(c.islower() for c in pw))
+            self.assertTrue(any(c.isupper() for c in pw))
+            self.assertTrue(any(c in string.punctuation for c in pw))
+
+    def test_random_extreme_count_still_fast_and_exact(self):
+        # 13 digits in 16 (the max with 3 other classes guaranteed):
+        # rejection sampling would effectively hang; construction
+        # must not, and the count must be exact.
+        pool, groups = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True)
+        for _ in range(50):
+            pw, bits = pg.generate_password_min_digits(
+                16, pool, groups, 13)
+            self.assertEqual(self._digits(pw), 13)
+        self.assertGreater(bits, 0)
+
+    def test_random_entropy_is_exact_count(self):
+        # Digits-only length 4, >= 4 digits: 10**4 outcomes.
+        pool, groups = pg.build_charset(
+            lowercase=False, uppercase=False, digits=True,
+            symbols=False)
+        self.assertAlmostEqual(
+            pg.min_digits_entropy_bits(4, pool, groups, 4),
+            4 * math.log2(10), places=9)
+        # Constrained entropy is below the unconstrained exact figure.
+        pool, groups = pg.build_charset(
+            lowercase=True, uppercase=True, digits=True, symbols=True)
+        self.assertLess(
+            pg.min_digits_entropy_bits(16, pool, groups, 8),
+            pg.password_entropy_bits(94, [26, 26, 10, 32], 16))
+
+    def test_random_impossible_counts_exit_2_no_output(self):
+        for argv in (
+                ["--length", "8", "--min-digits", "9"],   # over length
+                ["--length", "8", "--min-digits", "6"],   # classes cap
+                ["--length", "16", "--min-digits", "-1"],
+                ["--length", "16", "--min-digits", "257"],
+                ["--length", "16", "--min-digits", "2", "--no-digits"],
+                ["--length", "16", "--min-digits", "2",
+                 "--exclude-chars", "0123456789"]):
+            code, out, err = self._run_cli(argv)
+            self.assertEqual(code, 2, msg=argv)
+            self.assertEqual(out, "", msg=argv)
+            self.assertIn("--min-digits", err, msg=argv)
+
+    def test_random_no_repeat_composes(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-digits", "5", "--no-repeat",
+             "--count", "10", "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        for pw in out.splitlines():
+            self.assertEqual(len(set(pw)), 16)
+            self.assertGreaterEqual(self._digits(pw), 5)
+        # 11 distinct digits cannot come from a 10-digit pool.
+        code, out, err = self._run_cli(
+            ["--length", "20", "--min-digits", "11", "--no-repeat",
+             "--no-lowercase", "--no-uppercase", "--no-symbols"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+
+    def test_random_exclude_chars_and_no_ambiguous_compose(self):
+        # Digits left after both exclusions: 2-7 (0/1 ambiguous, 8/9
+        # excluded); the guarantee must draw only from those.
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-digits", "4", "--no-ambiguous",
+             "--exclude-chars", "89", "--count", "10", "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        for pw in out.splitlines():
+            self.assertGreaterEqual(self._digits(pw), 4)
+            self.assertTrue(all(c in "234567" for c in pw if c.isdigit()))
+
+    def test_pattern_forces_stars_to_digits(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "Cvcv-****", "--min-digits", "4",
+             "--count", "20", "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        for pw in out.splitlines():
+            self.assertRegex(pw, r"^[A-Z][aeiou][a-z][aeiou]-\d{4}$")
+
+    def test_pattern_literal_digits_count(self):
+        # Literal digits satisfy the minimum even with --no-digits.
+        code, out, err = self._run_cli(
+            ["--pattern", "cc-123", "--min-digits", "3", "--no-digits",
+             "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        self.assertRegex(out.strip(), r"^[a-z]{2}-123$")
+        code, out, err = self._run_cli(
+            ["--pattern", "cc-123", "--min-digits", "4", "--quiet"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("at most 3", err)
+
+    def test_pattern_entropy_exact_under_constraint(self):
+        # "**" with >= 2 digits over the 94-pool: 10*10 outcomes.
+        _, bits = pg.generate_pattern("**", min_digits=2)
+        self.assertAlmostEqual(bits, 2 * math.log2(10), places=9)
+        # Already satisfied by 'n': entropy unchanged.
+        _, bits = pg.generate_pattern("nn", min_digits=1)
+        self.assertAlmostEqual(bits, 2 * math.log2(10), places=9)
+
+    def test_pronounceable_exact_digit_count(self):
+        code, out, err = self._run_cli(
+            ["--pronounceable", "--length", "16", "--min-digits", "4",
+             "--count", "20", "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        for pw in out.splitlines():
+            self.assertEqual(len(pw), 16)
+            self.assertEqual(self._digits(pw), 4)
+            self.assertTrue(any(c in string.punctuation for c in pw))
+
+    def test_pronounceable_impossible_exit_2(self):
+        for argv in (
+                ["--pronounceable", "--length", "8", "--min-digits", "8"],
+                ["--pronounceable", "--length", "16", "--min-digits", "2",
+                 "--no-digits"]):
+            code, out, err = self._run_cli(argv)
+            self.assertEqual(code, 2, msg=argv)
+            self.assertEqual(out, "", msg=argv)
+            self.assertIn("--min-digits", err, msg=argv)
+
+    def test_passphrase_appends_digit_token(self):
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "3", "--min-digits", "3",
+             "--json"])
+        self.assertEqual(code, 0, msg=err)
+        item = json.loads(out)["passwords"][0]
+        parts = item["password"].split("-")
+        self.assertEqual(len(parts), 4)
+        self.assertRegex(parts[-1], r"^\d{3}$")
+        expected = pg.entropy_bits(len(pg.WORDLIST), 3) \
+            + 3 * math.log2(10)
+        self.assertAlmostEqual(item["entropy_bits"], round(expected, 2),
+                               places=9)
+
+    def test_composes_with_json_save_exclude_and_floor(self):
+        with tempfile.TemporaryDirectory() as d:
+            save = os.path.join(d, "pw.txt")
+            code, out, err = self._run_cli(
+                ["--length", "16", "--min-digits", "4", "--count", "3",
+                 "--json", "--save", save,
+                 "--exclude-pattern", "admin", "--min-entropy", "90"])
+            self.assertEqual(code, 0, msg=err)
+            data = json.loads(out)
+            self.assertEqual(len(data["passwords"]), 3)
+            for item in data["passwords"]:
+                self.assertGreaterEqual(self._digits(item["password"]), 4)
+                self.assertGreaterEqual(item["entropy_bits"], 90)
+            with open(save, encoding="utf-8") as f:
+                saved = f.read().splitlines()
+            self.assertEqual(
+                saved, [i["password"] for i in data["passwords"]])
+
+    def test_zero_is_no_minimum(self):
+        code, out, err = self._run_cli(
+            ["--length", "16", "--min-digits", "0", "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(out.strip()), 16)
+        code, out, err = self._run_cli(
+            ["--passphrase", "--words", "2", "--min-digits", "0",
+             "--quiet"])
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(out.strip().split("-")), 2)
 
 
 if __name__ == "__main__":

@@ -17,11 +17,16 @@ Usage:
     python password_generator.py --length 24 --exclude-pattern 'admin|1234'
     python password_generator.py --pattern "nnnn" --exclude-pattern 0
     python password_generator.py --length 24 --count 3 --json
+    python password_generator.py --length 24 --min-entropy 128
+    python password_generator.py --pronounceable --length 20 --min-entropy 80
+    python password_generator.py --length 16 --min-digits 4
+    python password_generator.py --pattern "Cvcv-****" --min-digits 3
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
@@ -30,7 +35,7 @@ import secrets
 import string
 import sys
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -58,7 +63,10 @@ def load_wordlist(path: str) -> list[str]:
     """Load a custom wordlist file for passphrases.
 
     Format: one word per line. Blank lines and comment lines (a ``#``
-    as the first non-whitespace character) are ignored. Words are
+    as the first non-whitespace character) are ignored. A UTF-8
+    byte-order mark is stripped (``utf-8-sig``), so a wordlist saved
+    by an editor that writes a BOM does not smuggle U+FEFF into the
+    first word — and from there into every passphrase using it. Words are
     deduplicated, preserving first occurrence, so the entropy estimate
     uses the real list size.
 
@@ -67,7 +75,7 @@ def load_wordlist(path: str) -> list[str]:
     holds more than one word.
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             lines = f.readlines()
     except FileNotFoundError:
         raise ValueError(f"wordlist file not found: {path}")
@@ -118,6 +126,45 @@ def entropy_bits_no_repeat(pool_size: int, length: int) -> float:
     if pool_size <= 1 or length <= 0:
         return 0.0
     return sum(math.log2(pool_size - i) for i in range(length))
+
+
+def _count_draws(pool_size: int, length: int, no_repeat: bool) -> int:
+    """Number of strings of `length` over a pool of `pool_size`:
+    pool_size**length, or the permutation count without replacement."""
+    if length < 0:
+        return 0
+    if length == 0:
+        return 1
+    if no_repeat:
+        return math.perm(pool_size, length) if length <= pool_size else 0
+    return pool_size ** length
+
+
+def password_entropy_bits(pool_size: int, group_sizes: list[int],
+                          length: int, *, no_repeat: bool = False) -> float:
+    """Exact entropy of a random password (new in v1.13.0).
+
+    generate_password() guarantees at least one character from every
+    enabled group when the length allows it, so the outcome space is
+    smaller than pool_size**length — the meter used to report the
+    full pool figure anyway, overstating a 4-character default
+    password as ~26.2 bits when only 26*26*10*32*4! outcomes exist
+    (~22.3 bits), and --min-entropy 25 happily accepted it. The
+    count here is exact (inclusion-exclusion over the groups), and
+    generation is uniform over that set, so log2(count) is the true
+    entropy. Too short to cover every group, there is no guarantee
+    and the count is the plain pool figure.
+    """
+    if length < len(group_sizes):
+        count = _count_draws(pool_size, length, no_repeat)
+    else:
+        count = 0
+        for r in range(len(group_sizes) + 1):
+            for subset in itertools.combinations(group_sizes, r):
+                term = _count_draws(pool_size - sum(subset), length,
+                                    no_repeat)
+                count += -term if r % 2 else term
+    return math.log2(count) if count > 1 else 0.0
 
 
 def rating(bits: float) -> str:
@@ -310,42 +357,193 @@ def build_charset(
 
 def generate_password(length: int, pool: str, groups: list[str],
                       *, no_repeat: bool = False) -> str:
-    """One password of `length` chars drawn from `pool`.
+    """One password of `length` chars drawn uniformly from `pool`.
 
     When the length allows it, guarantees at least one character from
     every enabled group (so --no-symbols really means "no symbols", and
-    a default password always contains all four classes).
+    a default password always contains all four classes). The draw is
+    uniform over exactly the passwords satisfying that guarantee
+    (rejection sampling: draw uniformly, redraw when a group is
+    missing), which is what makes password_entropy_bits() exact.
+    Before v1.13.0 one character per group was planted and the rest
+    filled in, which both skewed the distribution and let the meter
+    claim the full pool**length entropy.
 
     With ``no_repeat=True`` no character appears twice: draws are
     sampled without replacement (``secrets.SystemRandom().sample``),
     which needs ``length <= len(pool)`` — the caller checks that and
-    fails cleanly first. The groups are disjoint character sets, so
-    the one-per-group picks are already distinct from each other and
-    the remaining draws just avoid them.
+    fails cleanly first.
     """
-    if no_repeat:
-        rng = secrets.SystemRandom()
-        if length < len(groups):
-            # Too short to cover every group: just sample uniformly.
-            return "".join(rng.sample(pool, length))
-        chars = [rng.choice(g) for g in groups]
-        rest_pool = [c for c in pool if c not in chars]
-        chars += rng.sample(rest_pool, length - len(groups))
-        rng.shuffle(chars)
-        return "".join(chars)
-    if length < len(groups):
-        # Too short to cover every group: just draw uniformly.
-        return "".join(secrets.choice(pool) for _ in range(length))
-    chars = [secrets.choice(g) for g in groups]
-    chars += [secrets.choice(pool) for _ in range(length - len(groups))]
-    secrets.SystemRandom().shuffle(chars)
-    return "".join(chars)
+    rng = secrets.SystemRandom()
+    group_sets = [set(g) for g in groups] if length >= len(groups) else []
+    while True:
+        if no_repeat:
+            chars = rng.sample(pool, length)
+        else:
+            chars = [secrets.choice(pool) for _ in range(length)]
+        if all(not group.isdisjoint(chars) for group in group_sets):
+            return "".join(chars)
 
 
 def generate_passphrase(words: int, separator: str,
-                        wordlist: list[str] | None = None) -> str:
+                        wordlist: list[str] | None = None,
+                        min_digits: int = 0) -> str:
+    """A passphrase of `words` words joined by `separator`.
+
+    With ``min_digits > 0`` (--min-digits, v1.13.0) an extra token of
+    exactly that many random digits is appended after the separator
+    (e.g. "able-acid-483"), so the digit guarantee holds whatever
+    digits the words or separator happen to contain. The token adds
+    exactly min_digits * log2(10) bits.
+    """
     pool = WORDLIST if wordlist is None else wordlist
-    return separator.join(secrets.choice(pool) for _ in range(words))
+    passphrase = separator.join(secrets.choice(pool) for _ in range(words))
+    if min_digits > 0:
+        token = "".join(secrets.choice(string.digits)
+                        for _ in range(min_digits))
+        passphrase += separator + token
+    return passphrase
+
+
+# ---------------------------------------------------------------------------
+# Minimum digits (--min-digits, v1.13.0)
+#
+# Some sites demand at least N digits. The guarantee is built in, not
+# retried for: each mode either constructs a password that cannot
+# miss the count, or fails cleanly before printing anything.
+#   random:      uniform over the passwords with >= N digits (and the
+#                usual one-per-group guarantee), sampled by choosing
+#                the digit count with probability proportional to its
+#                exact outcome count — so the entropy reported is
+#                log2 of that exact count, never the unconstrained
+#                pool figure.
+#   --pattern:   uniform over the template outcomes with >= N digits
+#                (DP over positions; literal digits and 'n' count,
+#                '*' is forced to a digit where needed).
+#   pronounceable: exactly N digits inserted at random positions
+#                (syllables are letters, so that is the total).
+#   --passphrase: an N-digit token appended after the separator.
+# ---------------------------------------------------------------------------
+MAX_MIN_DIGITS = 256
+
+
+def validate_min_digits(value: int | None) -> int | None:
+    """Check a --min-digits value; return it unchanged (None = unset)."""
+    if value is not None and not 0 <= value <= MAX_MIN_DIGITS:
+        raise ValueError(
+            f"--min-digits must be between 0 and {MAX_MIN_DIGITS} "
+            f"(got {value})")
+    return value
+
+
+def _digit_split(pool: str, groups: list[str]) -> tuple[str, str, list[str]]:
+    """(digit chars, non-digit pool, non-digit groups) for a charset."""
+    digit_chars = "".join(c for c in pool if c in string.digits)
+    rest_pool = "".join(c for c in pool if c not in string.digits)
+    rest_groups = [g for g in groups
+                   if not any(c in string.digits for c in g)]
+    return digit_chars, rest_pool, rest_groups
+
+
+def _min_digits_counts(length: int, pool: str, groups: list[str],
+                       min_digits: int,
+                       no_repeat: bool) -> list[tuple[int, int]]:
+    """[(digit_count, outcome_count)] for digit_count >= min_digits.
+
+    An outcome is a password of `length` over `pool` with exactly
+    digit_count digits and — when the length allows it — at least one
+    character from every enabled group (the digit group is covered
+    by min_digits >= 1; the other groups must appear in the
+    non-digit positions). Counts are exact, so their sum's log2 is
+    the honest entropy of the constrained generation.
+    """
+    digit_chars, rest_pool, rest_groups = _digit_split(pool, groups)
+    guarantee = length >= len(groups)
+    counts: list[tuple[int, int]] = []
+    for d in range(min_digits, length + 1):
+        rest_len = length - d
+        if guarantee:
+            if rest_len < len(rest_groups):
+                continue
+            rest_count = 0
+            sizes = [len(g) for g in rest_groups]
+            for r in range(len(sizes) + 1):
+                for subset in itertools.combinations(sizes, r):
+                    term = _count_draws(len(rest_pool) - sum(subset),
+                                        rest_len, no_repeat)
+                    rest_count += -term if r % 2 else term
+        else:
+            rest_count = _count_draws(len(rest_pool), rest_len, no_repeat)
+        digit_count = _count_draws(len(digit_chars), d, no_repeat)
+        total = math.comb(length, d) * digit_count * rest_count
+        if total:
+            counts.append((d, total))
+    return counts
+
+
+def min_digits_entropy_bits(length: int, pool: str, groups: list[str],
+                            min_digits: int, *,
+                            no_repeat: bool = False) -> float:
+    """Exact entropy of a random password with >= min_digits digits;
+    0.0 when no such password exists (the caller reports why)."""
+    total = sum(count for _, count in _min_digits_counts(
+        length, pool, groups, min_digits, no_repeat))
+    return math.log2(total) if total > 1 else 0.0
+
+
+def generate_password_min_digits(length: int, pool: str,
+                                 groups: list[str], min_digits: int, *,
+                                 no_repeat: bool = False) -> tuple[str, float]:
+    """A random password with at least `min_digits` digits, uniform
+    over exactly those passwords (plus the one-per-group guarantee),
+    with its exact entropy. Raises ValueError when impossible."""
+    validate_min_digits(min_digits)
+    digit_chars, rest_pool, rest_groups = _digit_split(pool, groups)
+    if min_digits > 0 and not digit_chars:
+        raise ValueError(
+            "--min-digits cannot be met: digits are disabled or all "
+            "excluded (--no-digits / --exclude-chars removed them)")
+    counts = _min_digits_counts(length, pool, groups, min_digits,
+                                no_repeat)
+    total = sum(count for _, count in counts)
+    if not total:
+        raise ValueError(
+            f"--min-digits {min_digits} cannot be met by a "
+            f"length-{length} password from this character pool")
+    # Choose the digit count weighted by its exact outcome count,
+    # then positions, digits and the rest uniformly — overall uniform
+    # over the constrained set, however extreme min_digits is (plain
+    # rejection would effectively hang for e.g. 15 digits in 16).
+    pick = secrets.randbelow(total)
+    digit_count = counts[-1][0]
+    for d, count in counts:
+        if pick < count:
+            digit_count = d
+            break
+        pick -= count
+    rng = secrets.SystemRandom()
+    digit_positions = set(rng.sample(range(length), digit_count)) \
+        if digit_count else set()
+    if no_repeat:
+        digits = rng.sample(digit_chars, digit_count)
+    else:
+        digits = [secrets.choice(digit_chars) for _ in range(digit_count)]
+    rest_len = length - digit_count
+    group_sets = [set(g) for g in rest_groups] \
+        if length >= len(groups) else []
+    while True:
+        if no_repeat:
+            rest = rng.sample(rest_pool, rest_len) if rest_len else []
+        else:
+            rest = [secrets.choice(rest_pool) for _ in range(rest_len)]
+        if all(not group.isdisjoint(rest) for group in group_sets):
+            break
+    chars: list[str] = []
+    digit_iter, rest_iter = iter(digits), iter(rest)
+    for i in range(length):
+        chars.append(next(digit_iter) if i in digit_positions
+                     else next(rest_iter))
+    return "".join(chars), math.log2(total) if total > 1 else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +577,8 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
                      uppercase: bool = True, digits: bool = True,
                      symbols: bool = True,
                      exclude_ambiguous: bool = False,
-                     exclude_chars: str = "") -> tuple[str, float]:
+                     exclude_chars: str = "",
+                     min_digits: int | None = None) -> tuple[str, float]:
     """A password from a custom template plus its entropy in bits.
 
     Placeholders: ``C`` uppercase letter, ``c`` lowercase letter,
@@ -403,7 +602,18 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     letters-only pattern with all digits excluded used to fail in
     build_charset before a single character was drawn). Empty patterns
     and patterns longer than 256 characters are rejected.
+
+    With ``min_digits`` set (--min-digits, v1.13.0) the draw is
+    uniform over the template outcomes containing at least that many
+    digits: literal digits and ``n`` always count, ``*`` is forced
+    to a digit wherever the count requires it, and the entropy is
+    log2 of the exact number of surviving outcomes (counted by DP
+    over positions), not the unconstrained placeholder sum. A
+    template that cannot reach the count — even with every ``*`` a
+    digit — raises ValueError. Literal digits count even with
+    --no-digits, which only disables the ``n``/``*`` digit sets.
     """
+    validate_min_digits(min_digits)
     if not pattern:
         raise ValueError("pattern must not be empty")
     if "\n" in pattern or "\r" in pattern:
@@ -451,13 +661,12 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     # pool is only an error when it is totally empty and "*" is used.
     star_pool = "".join(pools.get(p, "") for p in ("C", "c", "n", "s"))
 
-    chars: list[str] = []
-    bits = 0.0
+    positions: list[str] = []
     i = 0
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\" and i + 1 < len(pattern):
-            chars.append(pattern[i + 1])
+            positions.append(pattern[i + 1])
             i += 2
             continue
         if ch in _PATTERN_PLACEHOLDERS:
@@ -479,15 +688,51 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
                     raise ValueError(
                         f"pattern placeholder {ch!r} needs "
                         f"{_PATTERN_NEEDS[ch]}")
-            chars.append(secrets.choice(choices))
-            bits += math.log2(len(choices))
+            positions.append(choices)
         else:
-            chars.append(ch)
+            positions.append(ch)
         i += 1
-    if len(chars) > 256:
+    if len(positions) > 256:
         raise ValueError(
-            f"pattern is too long: {len(chars)} characters (max 256)")
-    return "".join(chars), bits
+            f"pattern is too long: {len(positions)} characters (max 256)")
+    if not min_digits:
+        chars = [secrets.choice(choices) for choices in positions]
+        bits = sum(math.log2(len(choices)) for choices in positions)
+        return "".join(chars), bits
+    # DP: ways[i][k] = outcomes of positions[i:] with >= k digits.
+    ways: list[list[int]] = [[0] * (min_digits + 1)
+                             for _ in range(len(positions) + 1)]
+    ways[len(positions)][0] = 1
+    for i in range(len(positions) - 1, -1, -1):
+        digit_choices = sum(1 for c in positions[i] if c in string.digits)
+        other_choices = len(positions[i]) - digit_choices
+        for k in range(min_digits + 1):
+            ways[i][k] = (digit_choices * ways[i + 1][max(k - 1, 0)]
+                          + other_choices * ways[i + 1][k])
+    total = ways[0][min_digits]
+    if not total:
+        max_digits = sum(1 for choices in positions
+                         if any(c in string.digits for c in choices))
+        raise ValueError(
+            f"--min-digits {min_digits} cannot be met by the pattern "
+            f"{pattern!r}: it can contain at most {max_digits} "
+            f"digit(s) (literal digits and 'n' always count, '*' "
+            f"counts only where it can draw a digit); add 'n' or '*' "
+            f"placeholders or lower --min-digits")
+    chars = []
+    need = min_digits
+    for i, choices in enumerate(positions):
+        pick = secrets.randbelow(ways[i][need])
+        for c in choices:
+            weight = ways[i + 1][max(need - 1, 0)] \
+                if c in string.digits else ways[i + 1][need]
+            if pick < weight:
+                chars.append(c)
+                if c in string.digits:
+                    need = max(need - 1, 0)
+                break
+            pick -= weight
+    return "".join(chars), math.log2(total) if total > 1 else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +803,8 @@ def _maybe_capitalize(syllable: str, *, uppercase: bool,
 
 def generate_pronounceable(length: int, *, lowercase: bool = True,
                            uppercase: bool = True, digits: bool = True,
-                           symbols: bool = True) -> tuple[str, float]:
+                           symbols: bool = True,
+                           min_digits: int | None = None) -> tuple[str, float]:
     """A pronounceable password of exactly `length` characters.
 
     Syllables are joined until the target length is reached (the last
@@ -569,8 +815,30 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
     control capitalization. At least one syllable character is always
     kept, so very short lengths simply get fewer (or no) extras.
 
+    With ``min_digits > 0`` (--min-digits, v1.13.0) exactly that many
+    digits are inserted instead of one (syllables are letters, so the
+    total digit count is exact); at least one syllable character is
+    always kept, and the symbol is kept whenever it still fits
+    alongside the digits and that character. --no-digits, or a count
+    leaving no room for a syllable character, raises ValueError.
+
     Returns (password, entropy_bits).
     """
+    validate_min_digits(min_digits)
+    if min_digits:
+        if not digits:
+            raise ValueError(
+                "--min-digits cannot be met with --no-digits: "
+                "pronounceable syllables are letters, so the digits "
+                "have to be inserted — drop --no-digits or lower "
+                "--min-digits to 0")
+        if min_digits > length - 1:
+            raise ValueError(
+                f"--min-digits {min_digits} cannot be met by a "
+                f"pronounceable password of length {length}: at "
+                f"least one syllable character is always kept, so "
+                f"at most {length - 1} digit(s) fit; increase "
+                f"--length or lower --min-digits")
     if not (lowercase or uppercase or digits or symbols):
         raise ValueError("no character sets enabled")
     if not (lowercase or uppercase):
@@ -587,8 +855,15 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
         extra_sets.append(("digits", string.digits))
     if symbols:
         extra_sets.append(("symbols", string.punctuation))
-    # Keep at least one syllable character even for tiny lengths.
-    n_extras = min(len(extra_sets), max(0, length - 1))
+    if min_digits:
+        # Exactly min_digits digits; the symbol survives only when a
+        # syllable character still fits next to it.
+        symbol_included = symbols and length - min_digits >= 2
+        n_extras = min_digits + (1 if symbol_included else 0)
+    else:
+        symbol_included = False
+        # Keep at least one syllable character even for tiny lengths.
+        n_extras = min(len(extra_sets), max(0, length - 1))
     base_len = length - n_extras
 
     syllables: list[str] = []
@@ -614,11 +889,37 @@ def generate_pronounceable(length: int, *, lowercase: bool = True,
     chars = list("".join(syllables)[:base_len])
 
     inserted: set[str] = set()
-    for name, charset in extra_sets[:n_extras]:
-        chars.insert(secrets.randbelow(len(chars) + 1),
-                     secrets.choice(charset))
-        inserted.add(name)
-        bits += math.log2(len(charset)) + math.log2(len(chars))
+    if min_digits:
+        # Choose the extra positions as a set, then which of them is
+        # the symbol: log2(C(length, n_extras)) + log2(n_extras)
+        # position bits, with no insertion-order overcount.
+        rng = secrets.SystemRandom()
+        extra_positions = rng.sample(range(length), n_extras)
+        symbol_position = extra_positions.pop() if symbol_included else None
+        digit_positions = set(extra_positions)
+        placed: list[str] = []
+        base_iter = iter(chars)
+        for i in range(length):
+            if i in digit_positions:
+                placed.append(secrets.choice(string.digits))
+            elif i == symbol_position:
+                placed.append(secrets.choice(string.punctuation))
+            else:
+                placed.append(next(base_iter))
+        chars = placed
+        inserted.add("digits")
+        bits += math.log2(math.comb(length, n_extras)) \
+            + min_digits * math.log2(len(string.digits))
+        if symbol_included:
+            inserted.add("symbols")
+            bits += math.log2(n_extras) \
+                + math.log2(len(string.punctuation))
+    else:
+        for name, charset in extra_sets[:n_extras]:
+            chars.insert(secrets.randbelow(len(chars) + 1),
+                         secrets.choice(charset))
+            inserted.add(name)
+            bits += math.log2(len(charset)) + math.log2(len(chars))
     # The password is a string over the alphabet actually present in
     # it, so its entropy cannot exceed length * log2(that alphabet).
     # Only sets that were really inserted count: for tiny lengths the
@@ -664,30 +965,59 @@ def compile_exclude_pattern(pattern: str | None) -> re.Pattern[str] | None:
             f"--exclude-pattern is not a valid regular expression: {exc}")
 
 
+def _format_bits(bits: float) -> str:
+    """Entropy figure without a trailing ``.0`` (80, not 80.0)."""
+    return f"{bits:g}"
+
+
 def generate_excluding(make_one, exclude_pattern: re.Pattern[str] | None,
                        max_tries: int, *, what: str = "password",
-                       text_of=None):
-    """Draw from ``make_one()`` until one avoids ``exclude_pattern``.
+                       text_of=None,
+                       min_entropy: float | None = None,
+                       bits_of=None):
+    """Draw from ``make_one()`` until one candidate passes every filter.
 
-    ``make_one`` returns one candidate (a plain string, or a tuple
-    such as ``(password, bits)`` — then ``text_of`` picks the string
-    to test, defaulting to the candidate itself). With no pattern
-    this is a single draw, so existing behaviour is unchanged. When
-    every draw matches, raises ValueError after ``max_tries``
-    attempts instead of looping forever: a pattern that matches
-    almost everything the generator can produce (e.g. excluding
-    digits from a digits-only password) must fail loudly, not hang.
+    A candidate passes when it avoids ``exclude_pattern`` (when given)
+    and reaches ``min_entropy`` bits (when given; ``bits_of`` picks the
+    entropy figure from the candidate, for tuple candidates such as
+    ``(password, bits)`` — ``text_of`` likewise picks the string to
+    test against the pattern, defaulting to the candidate itself).
+    With neither filter this is a single draw, so existing behaviour
+    is unchanged. When every draw fails, raises ValueError after
+    ``max_tries`` attempts instead of looping forever: a pattern that
+    matches almost everything the generator can produce (e.g.
+    excluding digits from a digits-only password), or an entropy floor
+    above what the mode usually reaches, must fail loudly, not hang.
     """
     text_of = text_of or (lambda candidate: candidate)
+    if min_entropy is not None and bits_of is None:
+        raise ValueError("min_entropy needs bits_of to measure candidates")
     for _ in range(max_tries):
         candidate = make_one()
-        if exclude_pattern is None \
-                or not exclude_pattern.search(text_of(candidate)):
-            return candidate
+        if exclude_pattern is not None \
+                and exclude_pattern.search(text_of(candidate)):
+            continue
+        if min_entropy is not None and bits_of(candidate) < min_entropy:
+            continue
+        return candidate
+    tries = f"{max_tries} {'try' if max_tries == 1 else 'tries'}"
+    if exclude_pattern is not None and min_entropy is not None:
+        raise ValueError(
+            f"could not generate a {what} avoiding the excluded pattern "
+            f"{exclude_pattern.pattern!r} with at least "
+            f"{_format_bits(min_entropy)} bits of entropy after {tries} "
+            f"— loosen the pattern, lower --min-entropy, or raise "
+            f"--max-tries")
+    if min_entropy is not None:
+        raise ValueError(
+            f"could not generate a {what} with at least "
+            f"{_format_bits(min_entropy)} bits of entropy after {tries} "
+            f"— the floor may be above what this mode usually reaches; "
+            f"increase the length/words, lower --min-entropy, or raise "
+            f"--max-tries")
     raise ValueError(
         f"could not generate a {what} avoiding the excluded pattern "
-        f"{exclude_pattern.pattern!r} after {max_tries} "
-        f"{'try' if max_tries == 1 else 'tries'} — the pattern may "
+        f"{exclude_pattern.pattern!r} after {tries} — the pattern may "
         f"match almost everything this mode can generate; loosen the "
         f"pattern or raise --max-tries")
 
@@ -740,11 +1070,37 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "that must not contain a substring); composes with "
                    "--count, --save, --passphrase, --pattern and "
                    "--pronounceable")
+    p.add_argument("--min-entropy", type=float, default=None,
+                   metavar="BITS",
+                   help="entropy floor in bits: only print passwords "
+                   "whose estimated entropy reaches BITS, regenerating "
+                   "until one does (up to --max-tries attempts); "
+                   "composes with every mode, --count, --save, --json "
+                   "and --exclude-pattern. Modes whose entropy is fixed "
+                   "by their settings (random, --passphrase, --pattern) "
+                   "fail cleanly at once when the floor is above that "
+                   "figure instead of retrying pointlessly; "
+                   "--pronounceable draws vary, so it retries")
+    p.add_argument("--min-digits", type=int, default=None, metavar="N",
+                   help="guarantee at least N digits (0-256, default: "
+                   "no minimum beyond the usual one-per-class rule). "
+                   "Random passwords are uniform over the passwords "
+                   "with >= N digits (the one-per-class guarantee "
+                   "still applies, so N is capped by the classes "
+                   "enabled); --pattern forces '*' placeholders to "
+                   "digits where needed; --pronounceable inserts "
+                   "exactly N digits; --passphrase appends an "
+                   "N-digit token after the separator. Impossible "
+                   "counts (N over the length, digits disabled or "
+                   "all excluded) are clean errors; composes with "
+                   "--count, --json, --save, --exclude-pattern, "
+                   "--min-entropy and --no-repeat")
     p.add_argument("--max-tries", type=int, default=None,
                    help="how many times to retry generating a password "
-                   "that matches --exclude-pattern before giving up "
+                   "that matches --exclude-pattern or falls below "
+                   "--min-entropy before giving up "
                    "(default: 100, 1–10000); only applies with "
-                   "--exclude-pattern")
+                   "--exclude-pattern or --min-entropy")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--passphrase", action="store_true",
                       help="generate a word-based passphrase instead of a password")
@@ -806,6 +1162,13 @@ def main(argv: list[str] | None = None) -> int:
         raise fail("--count must be at least 1")
     if args.count > 100:
         raise fail("--count must be at most 100")
+
+    try:
+        validate_min_digits(args.min_digits)
+    except ValueError as exc:
+        raise fail(str(exc))
+    min_digits_note = (f" (at least {args.min_digits} digits)"
+                       if args.min_digits else "")
 
     if args.save is not None and os.path.isdir(args.save):
         # Fail before anything is generated or printed, so a bad
@@ -881,12 +1244,24 @@ def main(argv: list[str] | None = None) -> int:
                    "templates repeat characters by design, so there is "
                    "nothing to de-duplicate there")
 
-    # --max-tries is meaningless without a pattern to retry against:
+    if args.min_entropy is not None:
+        if not math.isfinite(args.min_entropy) or args.min_entropy <= 0:
+            raise fail("--min-entropy must be a positive number of bits "
+                       f"(got {_format_bits(args.min_entropy)}); a floor "
+                       f"of 0 or less would filter nothing")
+        if args.min_entropy > 10000:
+            raise fail("--min-entropy must be at most 10000 bits "
+                       f"(got {_format_bits(args.min_entropy)}); no mode "
+                       f"here reaches anywhere near that")
+
+    # --max-tries is meaningless without a filter to retry against:
     # silently ignoring it would hide the mistake, the same rule this
     # tool already applies to --words/--separator outside --passphrase.
-    if args.max_tries is not None and args.exclude_pattern is None:
-        raise fail("--max-tries only applies with --exclude-pattern: "
-                   "there is nothing to retry without a pattern to avoid")
+    if (args.max_tries is not None and args.exclude_pattern is None
+            and args.min_entropy is None):
+        raise fail("--max-tries only applies with --exclude-pattern or "
+                   "--min-entropy: there is nothing to retry without a "
+                   "pattern to avoid or an entropy floor to reach")
     max_tries = 100 if args.max_tries is None else args.max_tries
     if max_tries < 1:
         raise fail("--max-tries must be at least 1")
@@ -896,6 +1271,24 @@ def main(argv: list[str] | None = None) -> int:
         exclude_pattern = compile_exclude_pattern(args.exclude_pattern)
     except ValueError as exc:
         raise fail(str(exc))
+
+    def check_entropy_floor(bits: float, what: str, hint: str) -> None:
+        """Fail at once when a fixed-entropy mode cannot reach the floor.
+
+        Random, passphrase and pattern entropy is set by the settings,
+        not by the draw, so regenerating would never help: say what
+        the mode actually reaches and how to raise it, before anything
+        is generated or printed. (--pronounceable draws vary and is
+        filtered by retrying instead.)
+        """
+        if args.min_entropy is not None and bits < args.min_entropy:
+            raise fail(
+                f"--min-entropy {_format_bits(args.min_entropy)} cannot "
+                f"be met by {what}: it reaches ~{bits:.1f} bits; {hint}, "
+                f"or lower --min-entropy")
+
+    entropy_note = (f" (min entropy {_format_bits(args.min_entropy)} bits)"
+                    if args.min_entropy is not None else "")
 
     if args.passphrase and args.length is not None:
         # --length sets the length of a random password; a passphrase
@@ -934,11 +1327,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             wordlist = WORDLIST
             list_desc = f"built-in {len(WORDLIST)}-word list"
-        bits = entropy_bits(len(wordlist), words)
+        bits = entropy_bits(len(wordlist), words) \
+            + (args.min_digits or 0) * math.log2(len(string.digits))
+        check_entropy_floor(
+            bits, f"a {words}-word passphrase from "
+            f"the {list_desc}",
+            "add --words or use a larger --wordlist")
         try:
             passwords = [generate_excluding(
-                lambda: generate_passphrase(words, separator, wordlist),
-                exclude_pattern, max_tries, what="passphrase")
+                lambda: generate_passphrase(
+                    words, separator, wordlist,
+                    min_digits=args.min_digits or 0),
+                exclude_pattern, max_tries, what="passphrase",
+                min_entropy=args.min_entropy, bits_of=lambda pw: bits)
                 for _ in range(args.count)]
         except ValueError as exc:
             raise fail(str(exc))
@@ -950,7 +1351,8 @@ def main(argv: list[str] | None = None) -> int:
               save_path=args.save,
               meter=(f"# passphrase: {words} "
                      f"{_plural(words, 'word')} from the {list_desc}"
-                     f"{excl_note} — {strength_line(bits)}"))
+                     f"{excl_note}{entropy_note}{min_digits_note} "
+                     f"— {strength_line(bits)}"))
         return 0
 
     # --length is only meaningful for password modes. It used to be
@@ -982,6 +1384,25 @@ def main(argv: list[str] | None = None) -> int:
         # pools, and building the random-password pool first would
         # reject a pattern whose unused group was excluded (a
         # letters-only pattern with all digits excluded must work).
+        # Probe once: template entropy is fixed by the placeholders, so
+        # an unreachable floor (or a bad template) fails here, before
+        # the batch — regenerating could never change the figure.
+        try:
+            _, pattern_bits = generate_pattern(
+                args.pattern,
+                lowercase=not args.no_lowercase,
+                uppercase=not args.no_uppercase,
+                digits=not args.no_digits,
+                symbols=not args.no_symbols,
+                exclude_ambiguous=args.no_ambiguous,
+                exclude_chars=args.exclude_chars or "",
+                min_digits=args.min_digits,
+            )
+        except ValueError as exc:
+            raise fail(str(exc))
+        check_entropy_floor(
+            pattern_bits, f"the pattern {args.pattern!r}",
+            "add placeholders to the template")
         try:
             passwords = [generate_excluding(
                 lambda: generate_pattern(
@@ -992,9 +1413,12 @@ def main(argv: list[str] | None = None) -> int:
                     symbols=not args.no_symbols,
                     exclude_ambiguous=args.no_ambiguous,
                     exclude_chars=args.exclude_chars or "",
+                    min_digits=args.min_digits,
                 ),
                 exclude_pattern, max_tries, what="pattern password",
-                text_of=lambda pair: pair[0])
+                text_of=lambda pair: pair[0],
+                min_entropy=args.min_entropy,
+                bits_of=lambda pair: pair[1])
                 for _ in range(args.count)]
         except ValueError as exc:
             raise fail(str(exc))
@@ -1007,11 +1431,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.count == 1:
             meter = (f"# pattern password: template "
                      f"{args.pattern!r} (length {len(password)})"
-                     f"{excl_note} — {strength_line(bits)}")
+                     f"{excl_note}{entropy_note}{min_digits_note} "
+                     f"— {strength_line(bits)}")
         else:
             meter = (f"# pattern passwords: {args.count} x template "
                      f"{args.pattern!r} (length {len(password)})"
-                     f"{excl_note} — {strength_line(bits)}")
+                     f"{excl_note}{entropy_note}{min_digits_note} "
+                     f"— {strength_line(bits)}")
         _emit(passwords, "pattern", as_json=args.json,
               quiet=args.quiet, save_path=args.save, meter=meter)
         return 0
@@ -1023,6 +1449,21 @@ def main(argv: list[str] | None = None) -> int:
                        "syllables (use --no-digits/--no-symbols instead, "
                        "or drop --pronounceable for a digits/symbols-only "
                        "password)")
+        if args.min_digits:
+            # Fail before the batch, not on the first draw.
+            if args.no_digits:
+                raise fail("--min-digits cannot be met with "
+                           "--no-digits: pronounceable syllables are "
+                           "letters, so the digits have to be inserted "
+                           "— drop --no-digits or lower --min-digits "
+                           "to 0")
+            if args.min_digits > length - 1:
+                raise fail(f"--min-digits {args.min_digits} cannot be "
+                           f"met by a pronounceable password of "
+                           f"length {length}: at least one syllable "
+                           f"character is always kept, so at most "
+                           f"{length - 1} digit(s) fit; increase "
+                           f"--length or lower --min-digits")
         # Each password draws a different number of syllables, so their
         # entropy differs. The meter must describe the whole batch, not
         # just the last password drawn: report the weakest one. (Before
@@ -1039,10 +1480,13 @@ def main(argv: list[str] | None = None) -> int:
                         uppercase=not args.no_uppercase,
                         digits=not args.no_digits,
                         symbols=not args.no_symbols,
+                        min_digits=args.min_digits,
                     ),
                     exclude_pattern, max_tries,
                     what="pronounceable password",
-                    text_of=lambda pair: pair[0])
+                    text_of=lambda pair: pair[0],
+                    min_entropy=args.min_entropy,
+                    bits_of=lambda pair: pair[1])
                 passwords.append((password, pw_bits))
                 min_bits = pw_bits if min_bits is None else min(min_bits, pw_bits)
         except ValueError as exc:
@@ -1053,12 +1497,13 @@ def main(argv: list[str] | None = None) -> int:
                      if exclude_pattern is not None else "")
         if args.count == 1:
             meter = (f"# pronounceable password: length {length}, "
-                     f"syllable-based{excl_note} — "
-                     f"{strength_line(min_bits)}")
+                     f"syllable-based{excl_note}{entropy_note}"
+                     f"{min_digits_note} — {strength_line(min_bits)}")
         else:
             meter = (f"# pronounceable passwords: {args.count} x length "
-                     f"{length}, syllable-based{excl_note} — weakest "
-                     f"{strength_line(min_bits)}")
+                     f"{length}, syllable-based{excl_note}{entropy_note}"
+                     f"{min_digits_note} "
+                     f"— weakest {strength_line(min_bits)}")
         _emit(passwords, "pronounceable", as_json=args.json,
               quiet=args.quiet, save_path=args.save, meter=meter)
         return 0
@@ -1067,6 +1512,19 @@ def main(argv: list[str] | None = None) -> int:
     # password branch uses it. --pattern builds its own placeholder
     # pools (a letters-only pattern with all digits excluded must
     # work), and --pronounceable never draws from a pool.
+    if args.min_digits:
+        remaining_digits = set(string.digits)
+        if args.no_digits:
+            remaining_digits = set()
+        if args.no_ambiguous:
+            remaining_digits -= set(AMBIGUOUS_CHARS)
+        remaining_digits -= set(args.exclude_chars or "")
+        if not remaining_digits:
+            raise fail("--min-digits cannot be met: digits are "
+                       "disabled or all excluded (--no-digits / "
+                       "--exclude-chars / --no-ambiguous removed "
+                       "them all); enable digits or lower "
+                       "--min-digits to 0")
     try:
         pool, groups = build_charset(
             lowercase=not args.no_lowercase,
@@ -1095,13 +1553,45 @@ def main(argv: list[str] | None = None) -> int:
                    f"character pool ({len(pool)} characters after "
                    f"exclusions); got --length {length}")
 
-    bits = (entropy_bits_no_repeat(len(pool), length) if args.no_repeat
-            else entropy_bits(len(pool), length))
+    if args.min_digits:
+        digit_chars, _, rest_groups = _digit_split(pool, groups)
+        if not digit_chars:
+            raise fail("--min-digits cannot be met: digits are "
+                       "disabled or all excluded (--no-digits / "
+                       "--exclude-chars removed them); enable digits "
+                       "or lower --min-digits to 0")
+        bits = min_digits_entropy_bits(length, pool, groups,
+                                       args.min_digits,
+                                       no_repeat=args.no_repeat)
+        if bits == 0.0 and not _min_digits_counts(
+                length, pool, groups, args.min_digits, args.no_repeat):
+            max_digits = length - len(rest_groups) \
+                if length >= len(groups) else length
+            if args.no_repeat:
+                max_digits = min(max_digits, len(digit_chars))
+            raise fail(f"--min-digits {args.min_digits} cannot be met "
+                       f"by a length-{length} password here: at most "
+                       f"{max_digits} digit(s) fit (one character "
+                       f"from each enabled class is guaranteed"
+                       f"{', and --no-repeat caps digits at the digit pool' if args.no_repeat else ''}); "
+                       f"increase --length, disable a character "
+                       f"class, or lower --min-digits")
+    else:
+        bits = password_entropy_bits(
+            len(pool), [len(g) for g in groups], length,
+            no_repeat=args.no_repeat)
+    check_entropy_floor(
+        bits, f"a length-{length} password from a {len(pool)}-char pool",
+        "increase --length or enable more character sets")
     try:
         passwords = [generate_excluding(
-            lambda: generate_password(length, pool, groups,
-                                      no_repeat=args.no_repeat),
-            exclude_pattern, max_tries)
+            (lambda: generate_password_min_digits(
+                length, pool, groups, args.min_digits,
+                no_repeat=args.no_repeat)[0]) if args.min_digits else
+            (lambda: generate_password(length, pool, groups,
+                                       no_repeat=args.no_repeat)),
+            exclude_pattern, max_tries,
+            min_entropy=args.min_entropy, bits_of=lambda pw: bits)
             for _ in range(args.count)]
     except ValueError as exc:
         raise fail(str(exc))
@@ -1114,6 +1604,11 @@ def main(argv: list[str] | None = None) -> int:
         notes.append("no repeated characters")
     if exclude_pattern is not None:
         notes.append(f"excluded pattern {args.exclude_pattern!r}")
+    if args.min_entropy is not None:
+        notes.append(
+            f"min entropy {_format_bits(args.min_entropy)} bits")
+    if args.min_digits:
+        notes.append(f"at least {args.min_digits} digits")
     exclusion_note = f" ({'; '.join(notes)})" if notes else ""
     _emit([(password, bits) for password in passwords],
           "password", as_json=args.json, quiet=args.quiet,

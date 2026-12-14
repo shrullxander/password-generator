@@ -34,8 +34,8 @@ standard library only, fully offline.
   holds 10 characters, so `--length 11 --no-repeat` is an error); it
   does not apply to `--passphrase`, `--pronounceable` or `--pattern`,
   whose words, syllables and templates repeat characters by design.
-  The meter reports the sampling entropy
-  (`log2(pool) + log2(pool-1) + …`), which is slightly lower than the
+  The meter reports the exact sampling entropy of the
+  without-replacement outcome set, which is slightly lower than the
   with-replacement figure.
 - `--exclude-pattern REGEX` (new in v1.10.0) rejects any generated
   password the regex matches (searched anywhere in the password) and
@@ -46,6 +46,16 @@ standard library only, fully offline.
   invalid regex, `--max-tries` without `--exclude-pattern`, and a
   pattern no candidate can avoid are all clean errors with exit
   code 2 and no partial output.
+- `--min-entropy BITS` (new in v1.12.0) sets an entropy floor: only
+  passwords whose estimated entropy reaches BITS are printed,
+  regenerating until one does (up to `--max-tries` attempts). It
+  composes with every mode, `--count`, `--save`, `--json` and
+  `--exclude-pattern`; see Entropy floor below.
+- `--min-digits N` (new in v1.13.0) guarantees at least N digits in
+  every password, in every mode — built in by construction, not by
+  retrying. It composes with `--count`, `--json`, `--save`,
+  `--exclude-pattern`, `--min-entropy` and `--no-repeat`; see
+  Minimum digits below.
 - `--json` (new in v1.11.0) prints one machine-readable JSON object
   instead of plain lines — mode, count, and per-password entropy,
   rating and strength label — for scripting; see JSON output below.
@@ -131,6 +141,17 @@ python3 password_generator.py --length 24 --save passwords.txt
 python3 password_generator.py --length 24 --count 3 --save passwords.txt
 python3 password_generator.py --passphrase --words 6 --save passwords.txt
 
+# Entropy floor: only print passwords reaching 128 bits (24 chars
+# from the full pool is ~157 bits; 16 chars at ~105 would be refused)
+python3 password_generator.py --length 24 --min-entropy 128
+python3 password_generator.py --pronounceable --length 20 --min-entropy 80
+
+# At least 4 digits guaranteed (every mode; see Minimum digits)
+python3 password_generator.py --length 16 --min-digits 4
+python3 password_generator.py --pattern "Cvcv-****" --min-digits 3
+python3 password_generator.py --pronounceable --length 16 --min-digits 4
+python3 password_generator.py --passphrase --words 4 --min-digits 3
+
 # Machine-readable JSON for scripting (one object, every mode)
 python3 password_generator.py --length 24 --count 3 --json
 python3 password_generator.py --passphrase --words 6 --json
@@ -159,7 +180,9 @@ meter reports the weakest of the batch.
 | `--exclude-chars CHARS` | — | Exclude exactly these characters from random passwords and `--pattern` placeholder sets; combines with `--no-ambiguous`; not valid with `--passphrase`/`--pronounceable` |
 | `--no-repeat` | off | No character appears twice in a random password (draws without replacement); `--length` must not exceed the pool size; not valid with `--passphrase`/`--pronounceable`/`--pattern` |
 | `--exclude-pattern REGEX` | — | Reject generated passwords matching this regex (searched anywhere in the password) and regenerate instead, up to `--max-tries` attempts; composes with `--count`, `--save`, `--passphrase`, `--pattern` and `--pronounceable` |
-| `--max-tries N` | 100 | How many times to retry generating a password that matches `--exclude-pattern` before giving up (1–10000); only applies with `--exclude-pattern` |
+| `--min-entropy BITS` | — | Entropy floor in bits (positive, fractional allowed): only print passwords whose estimated entropy reaches BITS, regenerating up to `--max-tries` attempts; composes with every mode, `--count`, `--save`, `--json` and `--exclude-pattern`; a floor above a fixed-entropy mode's figure is a clean error, not a retry loop |
+| `--min-digits N` | — | Guarantee at least N digits (0–256) in every password, in every mode; impossible counts (N over the length, digits disabled or all excluded) are clean errors with exit code 2 and no output; composes with `--count`, `--json`, `--save`, `--exclude-pattern`, `--min-entropy` and `--no-repeat` |
+| `--max-tries N` | 100 | How many times to retry generating a password that matches `--exclude-pattern` or falls below `--min-entropy` before giving up (1–10000); only applies with `--exclude-pattern` or `--min-entropy` |
 | `--passphrase` | off | Generate a word passphrase instead |
 | `--pronounceable` | off | Generate a syllable-based pronounceable password |
 | `--pattern TEMPLATE` | — | Generate a password from a custom template (see Custom patterns); mutually exclusive with `--passphrase`/`--pronounceable`, and `--length` does not apply with it |
@@ -179,7 +202,7 @@ figures as well as the passwords:
 
 ```bash
 $ python3 password_generator.py --length 16 --count 2 --json
-{"mode": "password", "count": 2, "passwords": [{"password": "...", "length": 16, "entropy_bits": 104.87, "rating": "Very strong", "strength": "STRONG"}, {"password": "...", "length": 16, "entropy_bits": 104.87, "rating": "Very strong", "strength": "STRONG"}]}
+{"mode": "password", "count": 2, "passwords": [{"password": "...", "length": 16, "entropy_bits": 104.59, "rating": "Very strong", "strength": "STRONG"}, {"password": "...", "length": 16, "entropy_bits": 104.59, "rating": "Very strong", "strength": "STRONG"}]}
 ```
 
 `mode` is `password`, `passphrase`, `pronounceable` or `pattern`;
@@ -267,11 +290,105 @@ generation method, and rejecting a few candidates does not make the
 survivors weaker — it makes the *set* smaller, which the meter does
 not try to price in.
 
+## Entropy floor (`--min-entropy`)
+
+`--min-entropy BITS` (new in v1.12.0) is a floor on the meter's
+estimate: a candidate below BITS bits is discarded and regenerated,
+up to `--max-tries` attempts (default 100) per password, exactly like
+`--exclude-pattern` — the two compose, so a candidate must both avoid
+the pattern and reach the floor. It works in every mode and with
+`--count`, `--save` and `--json` (every `entropy_bits` in the JSON is
+then at least the floor); the meter notes the floor, e.g.
+`(min entropy 128 bits)`.
+
+How the floor interacts with each mode matters. Random passwords,
+passphrases and `--pattern` templates have entropy fixed by their
+settings — every draw reaches the same figure — so a floor above
+that figure can never be met by regenerating, and the tool fails at
+once with exit code 2, naming what the mode actually reaches and how
+to raise it (`--length 16 --min-entropy 128` reports ~104.6 bits and
+suggests a longer length) instead of burning retries. A floor at or
+below the figure passes on the first draw. `--pronounceable` draws
+genuinely vary, so there the floor really does filter: weak draws are
+regenerated until one reaches BITS, and a floor above what the length
+usually reaches exits 2 after `--max-tries` attempts with no partial
+output. BITS must be positive (fractional values like `104.5` are
+allowed); zero, negative, `nan`/`inf` and absurd values over 10000
+are rejected, and `--max-tries` now also applies with `--min-entropy`
+alone.
+
+```bash
+python3 password_generator.py --length 24 --min-entropy 128
+python3 password_generator.py --passphrase --words 8 --min-entropy 80
+python3 password_generator.py --pronounceable --length 20 --min-entropy 80 --max-tries 500
+python3 password_generator.py --length 24 --min-entropy 128 --exclude-pattern 'admin|1234'
+```
+
+## Minimum digits (`--min-digits`)
+
+`--min-digits N` (new in v1.13.0) guarantees at least N digits in
+every generated password — for sites that demand, say, 4 digits, not
+just one. The guarantee is constructed, never retried for, so even
+extreme counts (13 digits in a 16-character password) return
+instantly. It composes with `--count`, `--json`, `--save`,
+`--exclude-pattern`, `--min-entropy` and `--no-repeat` (which caps N
+at the digit pool size). N must be 0–256; `0` is no minimum. The
+meter notes the guarantee, e.g. `(at least 4 digits)`.
+
+Per mode:
+
+- **Random passwords** are drawn uniformly from exactly the
+  passwords with at least N digits *and* the usual guarantee of one
+  character from each enabled class — so with all four classes on,
+  N can be at most `length - 3` (disable a class, e.g. `--no-symbols`,
+  to fit more digits; a digits-only password can be all digits).
+  The reported entropy is `log2` of the exact number of surviving
+  outcomes, so a digit-heavy password honestly reports fewer bits
+  than an unconstrained one of the same length.
+- **`--pattern`** draws uniformly from the template outcomes with at
+  least N digits: literal digits and `n` always count, and `*`
+  placeholders are forced to digits where the count requires it
+  (`Cvcv-**** --min-digits 4` always ends in four digits). Literal
+  digits count even with `--no-digits`, which only disables the
+  `n`/`*` digit sets. Entropy is again the exact `log2` of the
+  surviving outcome count.
+- **`--pronounceable`** inserts exactly N digits at random positions
+  (syllables are letters, so the total is exact); the symbol is kept
+  whenever it still fits next to the digits and one syllable
+  character. `--no-digits` with N > 0 is an error, as is N leaving
+  no room for a syllable character.
+- **`--passphrase`** appends a token of exactly N random digits after
+  the separator (`able-acid-483`), adding exactly `N × log2(10)`
+  bits — the guarantee holds whatever digits the words or separator
+  happen to contain.
+
+Impossible counts fail cleanly with exit code 2 and nothing on
+stdout: N over the length (or over what the enabled classes leave
+room for), a negative N, digits disabled (`--no-digits`) or all
+excluded (`--exclude-chars '0123456789'`), or a pattern that cannot
+reach N even with every `*` a digit.
+
+```bash
+python3 password_generator.py --length 16 --min-digits 4
+python3 password_generator.py --length 16 --min-digits 10 --no-symbols
+python3 password_generator.py --pattern "Cvcv-****" --min-digits 3
+python3 password_generator.py --passphrase --words 4 --min-digits 3 --json
+```
+
 ## Strength meter
 
-Entropy is estimated as `length × log2(pool size)` for passwords and
-`words × log2(word-list size)` for passphrases, assuming a uniform
-random choice from the pool — which is what `secrets` gives you.
+Entropy for random passwords is `log2` of the exact number of
+passwords the settings can produce — including the guarantee of one
+character from each enabled class and any `--min-digits` minimum —
+and generation is uniform over that set, so the figure is exact, not
+an estimate. (Fixed in v1.13.0: the meter used to report
+`length × log2(pool size)`, ignoring the class guarantee — a
+4-character default password claimed ~26.2 bits and even passed
+`--min-entropy 25`, when only `26×26×10×32×4!` outcomes exist,
+~22.3 bits. A 16-character default password is 104.59 bits, not
+104.87.) Passphrases report `words × log2(word-list size)` (plus
+`N × log2(10)` for a `--min-digits` token), and patterns the exact
+`log2` of their outcome count.
 
 | Bits | Rating | Label |
 | --- | --- | --- |
@@ -300,7 +417,9 @@ words instead of the built-in list — useful for Diceware-grade
 entropy with the full EFF large word list (7,776 words), or for a
 wordlist in your own language.
 
-Format: one word per line, UTF-8 text. Blank lines and comment lines
+Format: one word per line, UTF-8 text (a UTF-8 byte-order mark is
+stripped, so a file saved by an editor that writes a BOM does not
+smuggle an invisible U+FEFF into the first word). Blank lines and comment lines
 (a `#` as the first non-whitespace character) are ignored, and
 duplicate words are removed — the strength meter uses the deduplicated
 list size, so the reported entropy is honest.
@@ -315,6 +434,11 @@ or empty (no usable words) file fails with a clear error and exit code
 `--wordlist` without `--passphrase` is also an error — custom wordlists
 only apply to passphrases. A small sample file is included:
 [`example-wordlist.txt`](example-wordlist.txt).
+
+Fixed in v1.12.0: a wordlist file starting with a UTF-8 byte-order
+mark used to keep the BOM (U+FEFF) attached to the first word, so
+every passphrase using that word contained an invisible character and
+never matched what was typed back. The BOM is now stripped on load.
 
 Entropy scales with list size: 5 words from a 7,776-word list is
 ~65 bits ("Strong"), while 5 words from the 24-word sample file is
