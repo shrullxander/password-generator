@@ -1862,5 +1862,203 @@ class TestMinDigits(unittest.TestCase):
         self.assertEqual(len(out.strip().split("-")), 2)
 
 
+class TestExcludeCharsFromPattern(unittest.TestCase):
+    """--exclude-chars-from-pattern CHARS (v1.14.0): the excluded
+    characters appear nowhere in a --pattern password — removed from
+    every placeholder set, and a template literal in the exclusion is
+    an error (unlike --exclude-chars, which is placeholder-only and
+    leaves literals alone)."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_placeholders_never_draw_excluded_chars(self):
+        for _ in range(200):
+            pw, _ = pg.generate_pattern(
+                "CcVvnsx*-nn",
+                exclude_chars_from_pattern="aA1!")
+            self.assertFalse(set(pw) & set("aA1!"))
+
+    def test_entropy_reflects_shrunken_sets(self):
+        # Digits 8/9 survive: 2 bits. Star pool 94 - 4 = 90.
+        _, bits = pg.generate_pattern(
+            "nn", exclude_chars_from_pattern="01234567")
+        self.assertAlmostEqual(bits, 2 * math.log2(2), places=9)
+        _, bits = pg.generate_pattern(
+            "**", exclude_chars_from_pattern="aA1!")
+        self.assertAlmostEqual(bits, 2 * math.log2(90), places=9)
+
+    def test_combines_with_exclude_chars_as_union(self):
+        # --exclude-chars drops 0, the new flag drops 1: 8 digits left.
+        for _ in range(100):
+            pw, bits = pg.generate_pattern(
+                "nn", exclude_chars="0",
+                exclude_chars_from_pattern="1")
+            self.assertFalse(set(pw) & set("01"))
+        self.assertAlmostEqual(bits, 2 * math.log2(8), places=9)
+
+    def test_literal_in_exclusion_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "conflicts with the pattern"):
+            pg.generate_pattern("a-nn", exclude_chars_from_pattern="a")
+        # Escaped literals count too: \C always prints a literal C.
+        with self.assertRaisesRegex(ValueError, "literal 'C'"):
+            pg.generate_pattern(r"\Cnn", exclude_chars_from_pattern="C")
+        # A trailing backslash is a literal backslash.
+        with self.assertRaisesRegex(ValueError, "conflicts with the pattern"):
+            pg.generate_pattern("nn\\", exclude_chars_from_pattern="\\")
+
+    def test_exclude_chars_alone_still_leaves_literals(self):
+        # Backward compatibility: --exclude-chars is placeholder-only,
+        # so the literal 'a' survives it (but not the new flag above).
+        pw, _ = pg.generate_pattern("a-nn", exclude_chars="a")
+        self.assertTrue(pw.startswith("a-"))
+
+    def test_emptied_placeholder_set_names_the_exclusion(self):
+        with self.assertRaisesRegex(
+                ValueError, "every character in that set was excluded"):
+            pg.generate_pattern(
+                "nnnn", exclude_chars_from_pattern="0123456789")
+        # A group the template never draws from may be emptied freely.
+        pw, _ = pg.generate_pattern(
+            "Cccc", exclude_chars_from_pattern="0123456789")
+        self.assertEqual(len(pw), 4)
+
+    def test_line_breaks_in_exclusion_rejected(self):
+        for bad in ("a\nb", "a\rb"):
+            with self.assertRaisesRegex(ValueError, "line breaks"):
+                pg.generate_pattern(
+                    "nn", exclude_chars_from_pattern=bad)
+
+    def test_composes_with_min_digits_exactly(self):
+        # Only digit 9 survives and both stars must be digits: "99",
+        # exactly one outcome, 0 bits.
+        pw, bits = pg.generate_pattern(
+            "**", exclude_chars_from_pattern="012345678",
+            min_digits=2)
+        self.assertEqual(pw, "99")
+        self.assertEqual(bits, 0.0)
+
+    def test_cli_success_and_meter_note(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "Cvcv-nnnn",
+             "--exclude-chars-from-pattern", "0O", "--count", "5"])
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(out.splitlines()), 5)
+        for pw in out.splitlines():
+            self.assertFalse(set(pw) & set("0O"))
+        self.assertIn("excluded from pattern '0O'", err)
+
+    def test_cli_json_entropy_is_exact(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "nn",
+             "--exclude-chars-from-pattern", "01234567", "--json"])
+        self.assertEqual(code, 0, msg=err)
+        item = json.loads(out)["passwords"][0]
+        self.assertTrue(set(item["password"]) <= set("89"))
+        self.assertEqual(item["entropy_bits"], 2.0)
+
+    def test_cli_requires_pattern(self):
+        for argv in (["--length", "16"],
+                     ["--passphrase"],
+                     ["--pronounceable"]):
+            code, out, err = self._run_cli(
+                argv + ["--exclude-chars-from-pattern", "x"])
+            self.assertEqual(code, 2, msg=argv)
+            self.assertIn("only applies with --pattern", err, msg=argv)
+            self.assertEqual(out, "", msg=argv)
+
+    def test_cli_empty_and_line_break_exclusions_exit_2(self):
+        for bad in ("", "a\nb"):
+            code, out, err = self._run_cli(
+                ["--pattern", "nn",
+                 "--exclude-chars-from-pattern", bad])
+            self.assertEqual(code, 2, msg=repr(bad))
+            self.assertIn("--exclude-chars-from-pattern", err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(out, "")
+
+    def test_cli_literal_conflict_exit_2_no_output(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "a-nn",
+             "--exclude-chars-from-pattern", "a", "--count", "3"])
+        self.assertEqual(code, 2)
+        self.assertIn("conflicts with the pattern", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_cli_combines_with_exclude_chars_and_no_ambiguous(self):
+        code, out, err = self._run_cli(
+            ["--pattern", "****", "--count", "20", "--quiet",
+             "--exclude-chars", "{}",
+             "--exclude-chars-from-pattern", "0",
+             "--no-ambiguous"])
+        self.assertEqual(code, 0, msg=err)
+        for pw in out.splitlines():
+            self.assertFalse(set(pw) & set("{}0" + pg.AMBIGUOUS_CHARS))
+
+
+class TestSaveAppendNewline(unittest.TestCase):
+    """Regression (v1.14.0): --save appended blindly, so saving to an
+    existing file whose last line had no trailing newline glued the
+    first saved password onto that line ("old-password" + "9003"
+    became one line matching neither password)."""
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = pg.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def _tmp_path(self, content):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+
+    def test_append_to_file_without_trailing_newline(self):
+        path = self._tmp_path("old-password")  # no trailing newline
+        try:
+            code, out, err = self._run_cli(
+                ["--pattern", "nnnn", "--count", "2",
+                 "--save", path, "--quiet"])
+            self.assertEqual(code, 0, msg=err)
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertEqual(lines, ["old-password"] + out.splitlines())
+        finally:
+            os.unlink(path)
+
+    def test_save_passwords_helper_inserts_separator(self):
+        path = self._tmp_path("old-password")
+        try:
+            pg.save_passwords(["new-one", "new-two"], path)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(
+                    f.read(), "old-password\nnew-one\nnew-two\n")
+        finally:
+            os.unlink(path)
+
+    def test_no_blank_line_when_file_already_ends_with_newline(self):
+        for content in ("old-password\n", ""):
+            path = self._tmp_path(content)
+            try:
+                pg.save_passwords(["new-one"], path)
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), content + "new-one\n")
+            finally:
+                os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

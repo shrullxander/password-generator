@@ -28,6 +28,11 @@ standard library only, fully offline.
   passwords and `--pattern` placeholder sets; it combines with
   `--no-ambiguous`, and likewise does not apply to `--passphrase` or
   `--pronounceable`.
+- `--exclude-chars-from-pattern CHARS` (new in v1.14.0) is the
+  stronger, `--pattern`-only exclusion: the given characters appear
+  nowhere in the result — removed from every placeholder set, and a
+  template literal in CHARS is a clean error instead of silently
+  breaking the guarantee; see Custom patterns below.
 - `--no-repeat` draws every character at most once (sampling without
   replacement) — for sites that reject repeated characters. `--length`
   must not exceed the pool size after exclusions (a digits-only pool
@@ -130,6 +135,10 @@ python3 password_generator.py --pattern "Cvcv-nnnn"
 # Three template passwords, symbols only in the template's fixed spots
 python3 password_generator.py --pattern "ss-nn" --count 3
 
+# Template passwords that never contain 0 or capital O anywhere —
+# placeholder draws and literals alike (a literal 0/O would be an error)
+python3 password_generator.py --pattern "Cvcv-nnnn" --exclude-chars-from-pattern '0O'
+
 # Passphrases only, no strength meter on stderr
 python3 password_generator.py --passphrase --words 6 --quiet
 
@@ -178,6 +187,7 @@ meter reports the weakest of the batch.
 | `--no-symbols` | off | Exclude symbols/punctuation |
 | `--no-ambiguous` | off | Exclude look-alike characters (`l`, `I`, `1`, `O`, `0`, `\|`) from random passwords; not valid with `--passphrase`/`--pronounceable` |
 | `--exclude-chars CHARS` | — | Exclude exactly these characters from random passwords and `--pattern` placeholder sets; combines with `--no-ambiguous`; not valid with `--passphrase`/`--pronounceable` |
+| `--exclude-chars-from-pattern CHARS` | — | Exclude exactly these characters from a `--pattern` password entirely (placeholder sets and literals; a literal in CHARS is an error); combines with `--exclude-chars`/`--no-ambiguous`; only valid with `--pattern` |
 | `--no-repeat` | off | No character appears twice in a random password (draws without replacement); `--length` must not exceed the pool size; not valid with `--passphrase`/`--pronounceable`/`--pattern` |
 | `--exclude-pattern REGEX` | — | Reject generated passwords matching this regex (searched anywhere in the password) and regenerate instead, up to `--max-tries` attempts; composes with `--count`, `--save`, `--passphrase`, `--pattern` and `--pronounceable` |
 | `--min-entropy BITS` | — | Entropy floor in bits (positive, fractional allowed): only print passwords whose estimated entropy reaches BITS, regenerating up to `--max-tries` attempts; composes with every mode, `--count`, `--save`, `--json` and `--exclude-pattern`; a floor above a fixed-entropy mode's figure is a clean error, not a retry loop |
@@ -258,6 +268,13 @@ so a `--save` failure (e.g. a missing parent directory) exits 2
 without printing anything. Previously the password was printed to
 stdout and the save failed afterwards — the user saw a password they
 believed was saved, but it was not.
+
+Fixed in v1.14.0: appending to an existing file whose last line had
+no trailing newline used to glue the first saved password onto that
+line (`old-password` + `9003` became the single line
+`old-password9003`, matching neither password). A newline separator
+is now written first in that case; files already ending with a
+newline (and empty files) get no extra blank line.
 
 ## Excluding patterns (`--exclude-pattern`)
 
@@ -513,6 +530,27 @@ rejected with exit code 2 — a password is printed (and `--save`'d)
 one per line, so a literal line break would split one password
 across two lines and a reader would see a phantom extra password.
 The same rule applies to `--separator` for passphrases.
+
+`--exclude-chars-from-pattern CHARS` (new in v1.14.0) guarantees the
+given characters appear nowhere in a template password. They are
+removed from every placeholder set — combining with `--exclude-chars`
+and `--no-ambiguous`, with the entropy meter pricing the shrunken
+sets exactly — and, unlike `--exclude-chars` (which is
+placeholder-only and leaves literals alone, so `--pattern "a-nn"
+--exclude-chars a` still starts with `a-`), a template literal in
+CHARS, escaped literals included, is a clean error with exit code 2:
+that literal would appear in every password from the template, so
+the guarantee could never hold. Remove the literal or drop the
+character from the exclusion. The flag only applies with `--pattern`
+(for random passwords use `--exclude-chars`), and an empty CHARS or
+one containing line breaks is rejected rather than silently doing
+nothing. It composes with `--count`, `--json`, `--save`,
+`--exclude-pattern`, `--min-entropy` and `--min-digits`.
+
+```bash
+python3 password_generator.py --pattern "Cvcv-nnnn" --exclude-chars-from-pattern '0O'
+python3 password_generator.py --pattern "****-nnnn" --exclude-chars-from-pattern '{}' --min-digits 4
+```
 
 Entropy is the sum of `log2` of each placeholder's set size; literal
 characters add nothing, so a template of mostly literals is weak by

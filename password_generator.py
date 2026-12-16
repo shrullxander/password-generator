@@ -14,6 +14,7 @@ Usage:
     python password_generator.py --passphrase --wordlist my-words.txt
     python password_generator.py --pronounceable --length 16
     python password_generator.py --pattern "Cvcv-nnnn"
+    python password_generator.py --pattern "Cvcv-nnnn" --exclude-chars-from-pattern '0O'
     python password_generator.py --length 24 --exclude-pattern 'admin|1234'
     python password_generator.py --pattern "nnnn" --exclude-pattern 0
     python password_generator.py --length 24 --count 3 --json
@@ -32,10 +33,11 @@ import math
 import os
 import re
 import secrets
+import stat
 import string
 import sys
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 #: Characters that look alike in many fonts (lowercase L, capital i,
 #: digit one, capital O, digit zero, vertical bar). --no-ambiguous
@@ -222,13 +224,40 @@ def save_passwords(passwords: list[str], path: str) -> None:
     passwords are sensitive, so the file must never be created
     world-readable (the 0600 mode is passed to ``os.open`` directly,
     so no umask can widen it). An existing file keeps its own mode
-    and is appended to, never truncated.
+    and is appended to, never truncated. When an existing regular
+    file does not end with a newline, one is written first (new in
+    v1.14.0): appending blindly used to glue the first saved password
+    onto the file's last line, corrupting both into a single line
+    that matched neither password.
 
     Raises ValueError with a plain-language message when the path is
     a directory or the file cannot be opened or written.
     """
     if os.path.isdir(path):
         raise ValueError(f"--save path is a directory, not a file: {path}")
+    prefix = ""
+    if passwords:
+        # Only a regular file is inspected: opening a FIFO to read
+        # its last byte would block, and devices (/dev/null,
+        # /dev/full) have no last line to protect. A file that
+        # cannot be read back (e.g. write-only permissions) is
+        # appended to as before; the open below reports any real
+        # error. An empty read (file shrank under us) needs no
+        # separator either.
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode) \
+                and info.st_size > 0:
+            try:
+                with open(path, "rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    last = existing.read(1)
+                if last and last != b"\n":
+                    prefix = "\n"
+            except OSError:
+                prefix = ""
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     except OSError as exc:
@@ -236,6 +265,8 @@ def save_passwords(passwords: list[str], path: str) -> None:
             f"cannot open --save file {path}: {exc.strerror or exc}")
     try:
         with os.fdopen(fd, "a", encoding="utf-8") as f:
+            if prefix:
+                f.write(prefix)
             for pw in passwords:
                 f.write(pw + "\n")
     except OSError as exc:
@@ -578,6 +609,7 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
                      symbols: bool = True,
                      exclude_ambiguous: bool = False,
                      exclude_chars: str = "",
+                     exclude_chars_from_pattern: str = "",
                      min_digits: int | None = None) -> tuple[str, float]:
     """A password from a custom template plus its entropy in bits.
 
@@ -612,10 +644,29 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     template that cannot reach the count — even with every ``*`` a
     digit — raises ValueError. Literal digits count even with
     --no-digits, which only disables the ``n``/``*`` digit sets.
+
+    ``exclude_chars_from_pattern`` (--exclude-chars-from-pattern,
+    v1.14.0) is the stronger, pattern-only exclusion: no character
+    in it may appear *anywhere* in the result. Like
+    ``exclude_chars`` it is removed from every placeholder set (the
+    two combine, and the entropy reflects the shrunken sets), but
+    unlike ``exclude_chars`` — which leaves template literals alone
+    — a literal (including an escaped one) that is in the exclusion
+    raises ValueError, because that literal would appear in every
+    password the template produces and the guarantee could never
+    hold. Line breaks in the exclusion are rejected too: a pattern
+    password never contains one, so excluding one would silently do
+    nothing.
     """
     validate_min_digits(min_digits)
     if not pattern:
         raise ValueError("pattern must not be empty")
+    if "\n" in exclude_chars_from_pattern \
+            or "\r" in exclude_chars_from_pattern:
+        raise ValueError(
+            "--exclude-chars-from-pattern must not contain line "
+            "breaks (\\n or \\r): pattern passwords never contain "
+            "them, so there is nothing to exclude")
     if "\n" in pattern or "\r" in pattern:
         # A password is printed (and --save'd) one per line: a literal
         # line break in the template would split one password across
@@ -630,6 +681,9 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
             chars = chars.translate(str.maketrans("", "", AMBIGUOUS_CHARS))
         if exclude_chars:
             chars = chars.translate(str.maketrans("", "", exclude_chars))
+        if exclude_chars_from_pattern:
+            chars = chars.translate(str.maketrans(
+                "", "", exclude_chars_from_pattern))
         return chars
 
     # (placeholder, enabled, raw set) for every placeholder except "*".
@@ -661,12 +715,31 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
     # pool is only an error when it is totally empty and "*" is used.
     star_pool = "".join(pools.get(p, "") for p in ("C", "c", "n", "s"))
 
+    def literal(char: str) -> str:
+        # --exclude-chars-from-pattern guarantees the excluded
+        # characters appear nowhere in the result, but a template
+        # literal appears in every result — so a literal in the
+        # exclusion is a contradiction, reported instead of silently
+        # breaking the guarantee (or silently dropping the literal
+        # and changing the template's shape). --exclude-chars alone
+        # keeps its old placeholder-only meaning and never lands here.
+        if char in exclude_chars_from_pattern:
+            raise ValueError(
+                f"--exclude-chars-from-pattern "
+                f"{exclude_chars_from_pattern!r} conflicts with the "
+                f"pattern {pattern!r}: literal {char!r} is in the "
+                f"exclusion but would appear in every password from "
+                f"this template; remove the literal from the pattern "
+                f"or drop {char!r} from "
+                f"--exclude-chars-from-pattern")
+        return char
+
     positions: list[str] = []
     i = 0
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\" and i + 1 < len(pattern):
-            positions.append(pattern[i + 1])
+            positions.append(literal(pattern[i + 1]))
             i += 2
             continue
         if ch in _PATTERN_PLACEHOLDERS:
@@ -684,13 +757,14 @@ def generate_pattern(pattern: str, *, lowercase: bool = True,
                             f"pattern placeholder {ch!r} needs "
                             f"{_PATTERN_NEEDS[ch]}, but every character "
                             f"in that set was excluded (--exclude-chars / "
+                            f"--exclude-chars-from-pattern / "
                             f"--no-ambiguous removed them all)")
                     raise ValueError(
                         f"pattern placeholder {ch!r} needs "
                         f"{_PATTERN_NEEDS[ch]}")
             positions.append(choices)
         else:
-            positions.append(ch)
+            positions.append(literal(ch))
         i += 1
     if len(positions) > 256:
         raise ValueError(
@@ -1054,6 +1128,16 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    "combines with --no-ambiguous); not valid with "
                    "--passphrase or --pronounceable, whose words and "
                    "syllables contain letters by design")
+    p.add_argument("--exclude-chars-from-pattern", metavar="CHARS",
+                   default=None,
+                   help="exclude exactly these characters from a "
+                   "--pattern password entirely: they are removed "
+                   "from every placeholder set (combining with "
+                   "--exclude-chars and --no-ambiguous), and a "
+                   "template literal in CHARS is an error, since it "
+                   "would appear in every password; only valid with "
+                   "--pattern (for random passwords use "
+                   "--exclude-chars)")
     p.add_argument("--no-repeat", action="store_true",
                    help="no character appears twice in a random password "
                    "(draws without replacement; some sites reject "
@@ -1237,6 +1321,18 @@ def main(argv: list[str] | None = None) -> int:
                    "passphrase words and pronounceable syllables contain "
                    "letters by design, so there is nothing to exclude there")
 
+    if args.exclude_chars_from_pattern is not None:
+        if args.pattern is None:
+            raise fail("--exclude-chars-from-pattern only applies "
+                       "with --pattern: it excludes characters from "
+                       "a template password (placeholder sets and "
+                       "literals alike); for a random password use "
+                       "--exclude-chars instead")
+        if not args.exclude_chars_from_pattern:
+            raise fail("--exclude-chars-from-pattern must not be "
+                       "empty: an empty exclusion excludes nothing, "
+                       "so the flag would silently do nothing")
+
     if args.no_repeat and (args.passphrase or args.pronounceable
                            or args.pattern is not None):
         raise fail("--no-repeat only applies to random passwords: "
@@ -1396,6 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
                 symbols=not args.no_symbols,
                 exclude_ambiguous=args.no_ambiguous,
                 exclude_chars=args.exclude_chars or "",
+                exclude_chars_from_pattern=(
+                    args.exclude_chars_from_pattern or ""),
                 min_digits=args.min_digits,
             )
         except ValueError as exc:
@@ -1413,6 +1511,8 @@ def main(argv: list[str] | None = None) -> int:
                     symbols=not args.no_symbols,
                     exclude_ambiguous=args.no_ambiguous,
                     exclude_chars=args.exclude_chars or "",
+                    exclude_chars_from_pattern=(
+                        args.exclude_chars_from_pattern or ""),
                     min_digits=args.min_digits,
                 ),
                 exclude_pattern, max_tries, what="pattern password",
@@ -1428,16 +1528,20 @@ def main(argv: list[str] | None = None) -> int:
         excl_note = (f" (excluded pattern "
                      f"{args.exclude_pattern!r})"
                      if exclude_pattern is not None else "")
+        from_pattern_note = (
+            f" (excluded from pattern "
+            f"{args.exclude_chars_from_pattern!r})"
+            if args.exclude_chars_from_pattern else "")
         if args.count == 1:
             meter = (f"# pattern password: template "
                      f"{args.pattern!r} (length {len(password)})"
-                     f"{excl_note}{entropy_note}{min_digits_note} "
-                     f"— {strength_line(bits)}")
+                     f"{excl_note}{from_pattern_note}{entropy_note}"
+                     f"{min_digits_note} — {strength_line(bits)}")
         else:
             meter = (f"# pattern passwords: {args.count} x template "
                      f"{args.pattern!r} (length {len(password)})"
-                     f"{excl_note}{entropy_note}{min_digits_note} "
-                     f"— {strength_line(bits)}")
+                     f"{excl_note}{from_pattern_note}{entropy_note}"
+                     f"{min_digits_note} — {strength_line(bits)}")
         _emit(passwords, "pattern", as_json=args.json,
               quiet=args.quiet, save_path=args.save, meter=meter)
         return 0
